@@ -1,14 +1,14 @@
-name: Docker image
+name: Docker images
 
-# Optional and manual: builds the Private VM image in docker/ for amd64 and
-# arm64 on native runners and pushes it to GitHub Container Registry.
-# Docker Hub is published by hand.
+# Optional and manual: builds both Private VM images in docker/, full and slim,
+# together with docker/docker-bake.hcl. It builds amd64 and arm64 on native
+# runners and pushes to GitHub Container Registry. Docker Hub is published by
+# hand.
 #
 # Tags, for toolset version T (docker/VERSION, MAJOR.MINOR.PATCH) on Ubuntu U:
-#   T-ubuntuU        e.g. 1.0.0-ubuntu26.04  (pin this one)
-#   MAJOR-ubuntuU    e.g. 1-ubuntu26.04
-#   ubuntuU          e.g. ubuntu26.04
-#   latest
+#   full: T-ubuntuU       MAJOR-ubuntuU       ubuntuU       latest
+#   slim: T-ubuntuU-slim  MAJOR-ubuntuU-slim  ubuntuU-slim  slim
+# e.g. 1.0.0-ubuntu26.04 and 1.0.0-ubuntu26.04-slim (pin these).
 
 on:
   workflow_dispatch:
@@ -32,7 +32,6 @@ jobs:
       toolset: ${{ steps.meta.outputs.toolset }}
       ubuntu: ${{ steps.meta.outputs.ubuntu }}
       base: ${{ steps.meta.outputs.base }}
-      tags: ${{ steps.meta.outputs.tags }}
     steps:
       - uses: actions/checkout@v4
 
@@ -43,19 +42,16 @@ jobs:
             echo "::error file=docker/VERSION::must be MAJOR.MINOR.PATCH, got '$toolset'"
             exit 1
           fi
-          # Pin ubuntu:latest to one digest so both architectures build on the
-          # same base and the tag names the Ubuntu release actually used.
+          # Pin ubuntu:latest to one digest so every image builds on the same
+          # base and the tags name the Ubuntu release actually used.
           digest="$(docker buildx imagetools inspect ubuntu:latest --format '{{json .Manifest}}' | jq -r .digest)"
           ubuntu="$(docker run --rm "ubuntu@${digest}" sh -c '. /etc/os-release && echo "$VERSION_ID"')"
-          tags="${IMAGE}:${toolset}-ubuntu${ubuntu} ${IMAGE}:${toolset%%.*}-ubuntu${ubuntu} ${IMAGE}:ubuntu${ubuntu} ${IMAGE}:latest"
           {
             echo "toolset=${toolset}"
             echo "ubuntu=${ubuntu}"
             echo "base=ubuntu@${digest}"
-            echo "tags=${tags}"
           } >> "$GITHUB_OUTPUT"
           echo "Building toolset ${toolset} on Ubuntu ${ubuntu} (${digest})" >> "$GITHUB_STEP_SUMMARY"
-          echo "Tags: ${tags}" >> "$GITHUB_STEP_SUMMARY"
 
   build:
     needs: prepare
@@ -68,8 +64,16 @@ jobs:
           - arch: arm64
             runner: ubuntu-24.04-arm
     runs-on: ${{ matrix.runner }}
+    env:
+      BASE_IMAGE: ${{ needs.prepare.outputs.base }}
+      TOOLSET_VERSION: ${{ needs.prepare.outputs.toolset }}
     steps:
       - uses: actions/checkout@v4
+
+      # The full image is ~3.3 GB unpacked, and it sits in both the build cache
+      # and the local image store; make room on the runner.
+      - name: Free disk space
+        run: sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
 
       - uses: docker/setup-buildx-action@v3
 
@@ -80,49 +84,42 @@ jobs:
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
-      # No cache from earlier runs: the image installs the latest agents and
+      # No cache from earlier runs: the images install the latest agents and
       # tools, and an old cached layer would quietly ship old ones. Within this
-      # job, the push below reuses the layers of this build.
-      - uses: docker/build-push-action@v6
-        with:
-          context: docker
-          platforms: linux/${{ matrix.arch }}
-          build-args: |
-            BASE_IMAGE=${{ needs.prepare.outputs.base }}
-            TOOLSET_VERSION=${{ needs.prepare.outputs.toolset }}
-          load: true
-          tags: retask-vm:smoke
+      # job, the push below reuses the layers built here.
+      - name: Build full and slim
+        run: docker buildx bake -f docker/docker-bake.hcl --set "*.platform=linux/${{ matrix.arch }}" --load
 
       - name: Smoke test
         run: |
-          docker run --rm --entrypoint bash retask-vm:smoke -c \
-            'set -e; for tool in retask claude codex agy gh glab node npm bun uv playwright playwright-cli; do printf "%-15s " "$tool"; "$tool" --version | head -n1; done'
+          docker run --rm --entrypoint bash retask-vm:latest -c \
+            'set -e; for tool in retask git gh glab claude codex agy node npm bun uv playwright playwright-cli; do printf "%-15s " "$tool"; "$tool" --version | head -n1; done'
+          docker run --rm --entrypoint bash retask-vm:slim -c \
+            'set -e; for tool in retask git gh glab curl wget jq; do printf "%-15s " "$tool"; "$tool" --version | head -n1; done; ! command -v node'
 
-      - id: build
+      - name: Push by digest
         if: inputs.push
-        uses: docker/build-push-action@v6
-        with:
-          context: docker
-          platforms: linux/${{ matrix.arch }}
-          build-args: |
-            BASE_IMAGE=${{ needs.prepare.outputs.base }}
-            TOOLSET_VERSION=${{ needs.prepare.outputs.toolset }}
-          labels: |
-            org.opencontainers.image.version=${{ needs.prepare.outputs.toolset }}-ubuntu${{ needs.prepare.outputs.ubuntu }}
-            org.opencontainers.image.revision=${{ github.sha }}
-          outputs: type=image,name=${{ env.IMAGE }},push-by-digest=true,name-canonical=true,push=true
-
-      - if: inputs.push
         run: |
-          mkdir -p "${{ runner.temp }}/digests"
-          digest="${{ steps.build.outputs.digest }}"
-          touch "${{ runner.temp }}/digests/${digest#sha256:}"
+          version_label="org.opencontainers.image.version=${TOOLSET_VERSION}-ubuntu${{ needs.prepare.outputs.ubuntu }}"
+          docker buildx bake -f docker/docker-bake.hcl \
+            --set "*.platform=linux/${{ matrix.arch }}" \
+            --set "*.tags=${IMAGE}" \
+            --set "*.output=type=image,push-by-digest=true,name-canonical=true,push=true" \
+            --set "full.labels.${version_label}" \
+            --set "slim.labels.${version_label}-slim" \
+            --set "*.labels.org.opencontainers.image.revision=${{ github.sha }}" \
+            --metadata-file "${RUNNER_TEMP}/bake-metadata.json"
+          for variant in full slim; do
+            digest="$(jq -r --arg v "$variant" '.[$v]["containerimage.digest"]' "${RUNNER_TEMP}/bake-metadata.json")"
+            mkdir -p "${RUNNER_TEMP}/digests/${variant}"
+            touch "${RUNNER_TEMP}/digests/${variant}/${digest#sha256:}"
+          done
 
       - if: inputs.push
         uses: actions/upload-artifact@v4
         with:
-          name: digest-${{ matrix.arch }}
-          path: ${{ runner.temp }}/digests/*
+          name: digests-${{ matrix.arch }}
+          path: ${{ runner.temp }}/digests/
           if-no-files-found: error
           retention-days: 1
 
@@ -134,7 +131,7 @@ jobs:
       - uses: actions/download-artifact@v4
         with:
           path: ${{ runner.temp }}/digests
-          pattern: digest-*
+          pattern: digests-*
           merge-multiple: true
 
       - uses: docker/setup-buildx-action@v3
@@ -146,22 +143,37 @@ jobs:
           password: ${{ secrets.GITHUB_TOKEN }}
 
       - name: Create the multi-arch tags
-        working-directory: ${{ runner.temp }}/digests
+        env:
+          TOOLSET: ${{ needs.prepare.outputs.toolset }}
+          UBUNTU: ${{ needs.prepare.outputs.ubuntu }}
         run: |
-          tag_args=()
-          for tag in ${{ needs.prepare.outputs.tags }}; do tag_args+=(-t "$tag"); done
-          sources=()
-          for digest in *; do sources+=("${IMAGE}@sha256:${digest}"); done
-          docker buildx imagetools create "${tag_args[@]}" \
-            --annotation "index:org.opencontainers.image.description=Run a Retask Private VM sandbox in Docker: the retask CLI, Claude Code, Codex, Antigravity CLI and common dev tools." \
-            --annotation "index:org.opencontainers.image.source=https://github.com/nwebxyz/retask-cli" \
-            --annotation "index:org.opencontainers.image.licenses=MIT" \
-            "${sources[@]}"
+          echo "### Published" >> "$GITHUB_STEP_SUMMARY"
+          for variant in full slim; do
+            if [ "$variant" = slim ]; then
+              suffix=-slim
+              moving=slim
+              description="Run a Retask Private VM sandbox in Docker: the retask CLI, git, gh and glab. Bring your own agents."
+            else
+              suffix=
+              moving=latest
+              description="Run a Retask Private VM sandbox in Docker: the retask CLI, Claude Code, Codex, Antigravity CLI and common dev tools."
+            fi
+            tags=(
+              "${IMAGE}:${TOOLSET}-ubuntu${UBUNTU}${suffix}"
+              "${IMAGE}:${TOOLSET%%.*}-ubuntu${UBUNTU}${suffix}"
+              "${IMAGE}:ubuntu${UBUNTU}${suffix}"
+              "${IMAGE}:${moving}"
+            )
+            tag_args=()
+            for tag in "${tags[@]}"; do tag_args+=(-t "$tag"); done
+            sources=()
+            for digest in "${RUNNER_TEMP}/digests/${variant}"/*; do sources+=("${IMAGE}@sha256:$(basename "$digest")"); done
 
-      - name: Inspect
-        run: |
-          docker buildx imagetools inspect "${IMAGE}:${{ needs.prepare.outputs.toolset }}-ubuntu${{ needs.prepare.outputs.ubuntu }}"
-          {
-            echo "### Published"
-            for tag in ${{ needs.prepare.outputs.tags }}; do echo "- \`$tag\`"; done
-          } >> "$GITHUB_STEP_SUMMARY"
+            docker buildx imagetools create "${tag_args[@]}" \
+              --annotation "index:org.opencontainers.image.description=${description}" \
+              --annotation "index:org.opencontainers.image.source=https://github.com/nwebxyz/retask-cli" \
+              --annotation "index:org.opencontainers.image.licenses=MIT" \
+              "${sources[@]}"
+            docker buildx imagetools inspect "${tags[0]}"
+            for tag in "${tags[@]}"; do echo "- \`$tag\`" >> "$GITHUB_STEP_SUMMARY"; done
+          done

@@ -7,6 +7,19 @@ code or the host.
 
 Full guide: <https://docs.retask.work/guides/private-vm-docker/>
 
+## Full or slim
+
+Every release ships two images, built together from the same [`Dockerfile`](Dockerfile):
+
+| | `retask-vm:latest` (full, the default) | `retask-vm:slim` |
+|---|---|---|
+| Contents | slim, plus Claude Code, Codex, Antigravity CLI, Node.js, Playwright with Chromium, Python and common dev tools | Ubuntu, the retask CLI, git, git-lfs, gh, glab, curl, wget, jq, ssh |
+| Download | ~1.4 GB | ~0.1 GB |
+| Agents | Ready to sign in | You install the ones you use (see [Customizing](#customizing)) |
+
+Use full unless download size matters more than having everything ready.
+The rest of this page applies to both; swap `:latest` for `:slim` to use slim.
+
 ## Quick start
 
 ```bash
@@ -84,23 +97,25 @@ two containers sharing one folder would share sign-ins and session folders.
 
 ## What's inside
 
-| Group | Tools |
-|---|---|
-| Retask | `retask` CLI (upgraded on every start) |
-| AI agents | Claude Code (`claude`), Codex (`codex`), Antigravity CLI (`agy`) |
-| JavaScript | nvm, Node.js LTS, npm, pnpm, yarn, bun, TypeScript (`tsc`), tsx |
-| Browser | Playwright with Chromium, `playwright-cli` |
-| Git hosting | git, git-lfs, GitHub CLI (`gh`), GitLab CLI (`glab`) |
-| Python | python3, pip, venv, pipx, uv |
-| Shell | curl, wget, jq, yq, ripgrep (`rg`), fd, fzf, tmux, vim, nano, tree, htop, rsync, sqlite3, build-essential, openssh-client |
+| Group | Tools | Image |
+|---|---|---|
+| Retask | `retask` CLI (upgraded on every start) | both |
+| Git hosting | git, git-lfs, GitHub CLI (`gh`), GitLab CLI (`glab`) | both |
+| Basics | curl, wget, jq, nano, less, unzip, openssh-client, sudo | both |
+| AI agents | Claude Code (`claude`), Codex (`codex`), Antigravity CLI (`agy`) | full |
+| JavaScript | nvm, Node.js LTS, npm, pnpm, yarn, bun, TypeScript (`tsc`), tsx | full |
+| Browser | Playwright with Chromium, `playwright-cli` | full |
+| Python | python3, pip, venv, pipx, uv | full |
+| Shell | yq, ripgrep (`rg`), fd, fzf, tmux, vim, tree, htop, rsync, sqlite3, build-essential | full |
 
 The container runs as `retask`, a non-root user with passwordless `sudo`.
 Claude Code's `--dangerously-skip-permissions` refuses to run as root, so the
 user can't be root. The agents, `retask` and Node.js packages are owned by
-`retask` and update themselves.
+`retask` and update themselves. `$RETASK_VM_VARIANT` says which image a
+container runs (`full` or `slim`).
 
-Headless browser automation works for any user and from any folder. That
-covers `playwright-cli`, `playwright screenshot`, and scripts that
+In the full image, headless browser automation works for any user and from any
+folder. That covers `playwright-cli`, `playwright screenshot`, and scripts that
 `require('playwright')`, because `NODE_PATH` points at the global packages.
 Chromium and its system libraries are preinstalled in `/ms-playwright`.
 Inside the container, `localhost` is the container. Use `host.docker.internal`
@@ -120,33 +135,40 @@ to reach the host; on Linux, also add `--add-host=host.docker.internal:host-gate
 
 ## Tags
 
-Tags are `<toolset>-ubuntu<release>`. The toolset version in [`VERSION`](VERSION)
-follows semver and goes up whenever the tool set changes. The retask CLI version
-is not in the tag because the container upgrades the CLI on every start.
+Tags are `<toolset>-ubuntu<release>`, with `-slim` added for the slim image.
+The toolset version in [`VERSION`](VERSION) follows semver and covers both
+images; it goes up whenever either tool set changes. The retask CLI version is
+not in the tag because the container upgrades the CLI on every start.
 
-| Tag | Example | Moves when |
+| Full | Slim | Moves when |
 |---|---|---|
-| `<toolset>-ubuntu<release>` | `1.0.0-ubuntu26.04` | never; pin this for reproducible setups |
-| `<major>-ubuntu<release>` | `1-ubuntu26.04` | any compatible toolset release |
-| `ubuntu<release>` | `ubuntu26.04` | any toolset release on that Ubuntu |
-| `latest` | `latest` | every release |
+| `1.0.0-ubuntu26.04` | `1.0.0-ubuntu26.04-slim` | never; pin this for reproducible setups |
+| `1-ubuntu26.04` | `1-ubuntu26.04-slim` | any compatible toolset release |
+| `ubuntu26.04` | `ubuntu26.04-slim` | any toolset release on that Ubuntu |
+| `latest` | `slim` | every release |
 
 ## Building and publishing
 
+Both images build together with [`docker-bake.hcl`](docker-bake.hcl), from the
+repository root. They share the Dockerfile's `base` stage, so it's built once:
+
 ```bash
-docker build -t retask-vm docker/
+TOOLSET_VERSION=$(cat docker/VERSION) docker buildx bake -f docker/docker-bake.hcl --load
+# → retask-vm:latest (full) and retask-vm:slim
 ```
 
-The image builds from `ubuntu:latest`. Pass `--build-arg BASE_IMAGE=ubuntu:24.04`
-for another release, or `--build-arg RETASK_VERSION=1.3.0` to pin the CLI baked
-into the image.
+Name a target to build only one image (`... --load slim`), or use plain Docker:
+`docker build --target slim docker/`. The images build from `ubuntu:latest`. To
+change that or pin the CLI baked in, set `BASE_IMAGE=ubuntu:24.04` in the
+environment for bake, or pass `--build-arg RETASK_VERSION=1.3.0`.
 
-The [Docker image](../.github/workflows/docker-image.yml) workflow is optional and
-runs only when started by hand (**Actions → Docker image → Run workflow**). It
-builds amd64 and arm64 on native runners, smoke-tests both, and pushes the tags
-above to `ghcr.io/nwebxyz/retask-vm`. After the first push, set the package's
-visibility to **Public** under the organization's **Packages → retask-vm →
-Package settings**. Docker Hub is published by hand.
+The [Docker images](../.github/workflows/docker-image.yml) workflow is optional and
+runs only when started by hand (**Actions → Docker images → Run workflow**).
+Every run builds full and slim for amd64 and arm64 on native runners,
+smoke-tests all four, and pushes the tags above to `ghcr.io/nwebxyz/retask-vm`.
+After the first push, set the package's visibility to **Public** under the
+organization's **Packages → retask-vm → Package settings**. Docker Hub is
+published by hand.
 
 To release a new tool set: change the Dockerfile, bump `docker/VERSION`, merge,
 then run the workflow.

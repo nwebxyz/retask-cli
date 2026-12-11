@@ -56,8 +56,9 @@ if [ "$(id -u)" = 0 ]; then
   fi
 
   ids="$(id -u retask):$(id -g retask)"
+  # /opt/nvm and /ms-playwright exist only in the full image.
   for dir in /opt/retask /opt/nvm /ms-playwright; do
-    if [ "$(stat -c %u:%g "$dir")" != "$ids" ]; then
+    if [ -e "$dir" ] && [ "$(stat -c %u:%g "$dir")" != "$ids" ]; then
       log "giving $dir to retask ($ids), once per new container"
       chown -R "$ids" "$dir"
     fi

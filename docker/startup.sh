@@ -22,8 +22,12 @@
 # Use the gh login for git over HTTPS:
 # gh auth setup-git
 
-# Keep the agents current between image releases:
+# Full image: keep the agents current between image releases:
 # npm install -g @anthropic-ai/claude-code@latest @openai/codex@latest
+
+# Slim image: install the agents you use. Claude Code's native installer puts
+# it in ~/.local, inside this folder, so it installs once and updates itself:
+# command -v claude >/dev/null || curl -fsSL https://claude.ai/install.sh | bash
 
 # Environment for every session:
 # export GOPATH="$HOME/go"

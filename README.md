@@ -49,6 +49,7 @@ docker run -dit --name retask-acme --restart unless-stopped \
   ghcr.io/nwebxyz/retask-vm:latest
 ```
 
+For a ~0.1 GB image with just the CLI, git, `gh` and `glab`, use `ghcr.io/nwebxyz/retask-vm:slim`.
 See [`docker/README.md`](docker/README.md) for what's inside, customizing and tags.
 
 ### Build from source
