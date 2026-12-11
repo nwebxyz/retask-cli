@@ -1,0 +1,167 @@
+name: Docker image
+
+# Optional and manual: builds the Private VM image in docker/ for amd64 and
+# arm64 on native runners and pushes it to GitHub Container Registry.
+# Docker Hub is published by hand.
+#
+# Tags, for toolset version T (docker/VERSION, MAJOR.MINOR.PATCH) on Ubuntu U:
+#   T-ubuntuU        e.g. 1.0.0-ubuntu26.04  (pin this one)
+#   MAJOR-ubuntuU    e.g. 1-ubuntu26.04
+#   ubuntuU          e.g. ubuntu26.04
+#   latest
+
+on:
+  workflow_dispatch:
+    inputs:
+      push:
+        description: Push to ghcr.io (off builds without pushing)
+        type: boolean
+        default: true
+
+permissions:
+  contents: read
+  packages: write
+
+env:
+  IMAGE: ghcr.io/nwebxyz/retask-vm
+
+jobs:
+  prepare:
+    runs-on: ubuntu-latest
+    outputs:
+      toolset: ${{ steps.meta.outputs.toolset }}
+      ubuntu: ${{ steps.meta.outputs.ubuntu }}
+      base: ${{ steps.meta.outputs.base }}
+      tags: ${{ steps.meta.outputs.tags }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - id: meta
+        run: |
+          toolset="$(tr -d '[:space:]' < docker/VERSION)"
+          if [[ ! "$toolset" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "::error file=docker/VERSION::must be MAJOR.MINOR.PATCH, got '$toolset'"
+            exit 1
+          fi
+          # Pin ubuntu:latest to one digest so both architectures build on the
+          # same base and the tag names the Ubuntu release actually used.
+          digest="$(docker buildx imagetools inspect ubuntu:latest --format '{{json .Manifest}}' | jq -r .digest)"
+          ubuntu="$(docker run --rm "ubuntu@${digest}" sh -c '. /etc/os-release && echo "$VERSION_ID"')"
+          tags="${IMAGE}:${toolset}-ubuntu${ubuntu} ${IMAGE}:${toolset%%.*}-ubuntu${ubuntu} ${IMAGE}:ubuntu${ubuntu} ${IMAGE}:latest"
+          {
+            echo "toolset=${toolset}"
+            echo "ubuntu=${ubuntu}"
+            echo "base=ubuntu@${digest}"
+            echo "tags=${tags}"
+          } >> "$GITHUB_OUTPUT"
+          echo "Building toolset ${toolset} on Ubuntu ${ubuntu} (${digest})" >> "$GITHUB_STEP_SUMMARY"
+          echo "Tags: ${tags}" >> "$GITHUB_STEP_SUMMARY"
+
+  build:
+    needs: prepare
+    strategy:
+      fail-fast: true
+      matrix:
+        include:
+          - arch: amd64
+            runner: ubuntu-24.04
+          - arch: arm64
+            runner: ubuntu-24.04-arm
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: docker/setup-buildx-action@v3
+
+      - if: inputs.push
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      # No cache from earlier runs: the image installs the latest agents and
+      # tools, and an old cached layer would quietly ship old ones. Within this
+      # job, the push below reuses the layers of this build.
+      - uses: docker/build-push-action@v6
+        with:
+          context: docker
+          platforms: linux/${{ matrix.arch }}
+          build-args: |
+            BASE_IMAGE=${{ needs.prepare.outputs.base }}
+            TOOLSET_VERSION=${{ needs.prepare.outputs.toolset }}
+          load: true
+          tags: retask-vm:smoke
+
+      - name: Smoke test
+        run: |
+          docker run --rm --entrypoint bash retask-vm:smoke -c \
+            'set -e; for tool in retask claude codex agy gh glab node npm bun uv playwright playwright-cli; do printf "%-15s " "$tool"; "$tool" --version | head -n1; done'
+
+      - id: build
+        if: inputs.push
+        uses: docker/build-push-action@v6
+        with:
+          context: docker
+          platforms: linux/${{ matrix.arch }}
+          build-args: |
+            BASE_IMAGE=${{ needs.prepare.outputs.base }}
+            TOOLSET_VERSION=${{ needs.prepare.outputs.toolset }}
+          labels: |
+            org.opencontainers.image.version=${{ needs.prepare.outputs.toolset }}-ubuntu${{ needs.prepare.outputs.ubuntu }}
+            org.opencontainers.image.revision=${{ github.sha }}
+          outputs: type=image,name=${{ env.IMAGE }},push-by-digest=true,name-canonical=true,push=true
+
+      - if: inputs.push
+        run: |
+          mkdir -p "${{ runner.temp }}/digests"
+          digest="${{ steps.build.outputs.digest }}"
+          touch "${{ runner.temp }}/digests/${digest#sha256:}"
+
+      - if: inputs.push
+        uses: actions/upload-artifact@v4
+        with:
+          name: digest-${{ matrix.arch }}
+          path: ${{ runner.temp }}/digests/*
+          if-no-files-found: error
+          retention-days: 1
+
+  publish:
+    if: inputs.push
+    needs: [prepare, build]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: ${{ runner.temp }}/digests
+          pattern: digest-*
+          merge-multiple: true
+
+      - uses: docker/setup-buildx-action@v3
+
+      - uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Create the multi-arch tags
+        working-directory: ${{ runner.temp }}/digests
+        run: |
+          tag_args=()
+          for tag in ${{ needs.prepare.outputs.tags }}; do tag_args+=(-t "$tag"); done
+          sources=()
+          for digest in *; do sources+=("${IMAGE}@sha256:${digest}"); done
+          docker buildx imagetools create "${tag_args[@]}" \
+            --annotation "index:org.opencontainers.image.description=Run a Retask Private VM sandbox in Docker: the retask CLI, Claude Code, Codex, Antigravity CLI and common dev tools." \
+            --annotation "index:org.opencontainers.image.source=https://github.com/nwebxyz/retask-cli" \
+            --annotation "index:org.opencontainers.image.licenses=MIT" \
+            "${sources[@]}"
+
+      - name: Inspect
+        run: |
+          docker buildx imagetools inspect "${IMAGE}:${{ needs.prepare.outputs.toolset }}-ubuntu${{ needs.prepare.outputs.ubuntu }}"
+          {
+            echo "### Published"
+            for tag in ${{ needs.prepare.outputs.tags }}; do echo "- \`$tag\`"; done
+          } >> "$GITHUB_STEP_SUMMARY"
