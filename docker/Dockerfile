@@ -33,8 +33,8 @@ SHELL ["/bin/bash", "-o", "pipefail", "-c"]
 
 RUN apt-get update \
  && apt-get install -y --no-install-recommends \
-      ca-certificates curl git git-lfs jq less nano openssh-client procps sudo \
-      tini tzdata unzip wget xz-utils \
+      ca-certificates curl git git-lfs jq less nano procps sudo tini tzdata \
+      unzip wget xz-utils \
  && rm -rf /var/lib/apt/lists/*
 
 # GitHub CLI from GitHub's own apt repository (Ubuntu's package lags behind).

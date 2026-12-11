@@ -13,7 +13,7 @@ Every release ships two images, built together from the same [`Dockerfile`](Dock
 
 | | `retask-vm:latest` (full, the default) | `retask-vm:slim` |
 |---|---|---|
-| Contents | slim, plus Claude Code, Codex, Antigravity CLI, Node.js, Playwright with Chromium, Python and common dev tools | Ubuntu, the retask CLI, git, git-lfs, gh, glab, curl, wget, jq, ssh |
+| Contents | slim, plus Claude Code, Codex, Antigravity CLI, Node.js, Playwright with Chromium, Python and common dev tools | Ubuntu, the retask CLI, git, git-lfs, gh, glab, curl, wget, jq |
 | Download | ~1.4 GB | ~0.1 GB |
 | Agents | Ready to sign in | You install the ones you use (see [Customizing](#customizing)) |
 
@@ -87,7 +87,7 @@ The folder mounted at `/home/retask` is the container's home folder. Everything
 that should outlive the container lives there:
 
 - agent sign-ins: `~/.claude`, `~/.codex`, Antigravity's config
-- `gh` and `glab` sign-ins, `~/.gitconfig`, `~/.ssh`
+- `gh` and `glab` sign-ins, `~/.gitconfig`
 - `~/startup.sh`, your startup steps
 - `~/sessions`, session folders and `retask.log`
 
@@ -101,7 +101,7 @@ two containers sharing one folder would share sign-ins and session folders.
 |---|---|---|
 | Retask | `retask` CLI (upgraded on every start) | both |
 | Git hosting | git, git-lfs, GitHub CLI (`gh`), GitLab CLI (`glab`) | both |
-| Basics | curl, wget, jq, nano, less, unzip, openssh-client, sudo | both |
+| Basics | curl, wget, jq, nano, less, unzip, sudo | both |
 | AI agents | Claude Code (`claude`), Codex (`codex`), Antigravity CLI (`agy`) | full |
 | JavaScript | nvm, Node.js LTS, npm, pnpm, yarn, bun, TypeScript (`tsc`), tsx | full |
 | Browser | Playwright with Chromium, `playwright-cli` | full |
@@ -113,6 +113,11 @@ Claude Code's `--dangerously-skip-permissions` refuses to run as root, so the
 user can't be root. The agents, `retask` and Node.js packages are owned by
 `retask` and update themselves. `$RETASK_VM_VARIANT` says which image a
 container runs (`full` or `slim`).
+
+Neither image has an SSH client; git works over HTTPS. Sessions clone their
+repositories over HTTPS even when the sandbox lists a `git@` URL, and
+`gh auth setup-git` in `~/startup.sh` lets your own git commands use the `gh`
+sign-in.
 
 In the full image, headless browser automation works for any user and from any
 folder. That covers `playwright-cli`, `playwright screenshot`, and scripts that
