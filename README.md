@@ -32,6 +32,26 @@ irm https://retask.work/install.ps1 | iex
 go install github.com/nwebxyz/retask-cli/cmd/retask@latest
 ```
 
+### Docker (Private VM)
+
+`ghcr.io/nwebxyz/retask-vm` runs a Private VM sandbox in an isolated container.
+It comes with the CLI, Claude Code, Codex, Antigravity CLI and common dev tools,
+and upgrades the CLI on every start. Use one folder per workspace:
+
+```bash
+export NWEB_API_KEY="nweb_pat_..."            # once, reused by every container
+mkdir -p ~/retask/acme && cd ~/retask/acme    # one folder per workspace
+docker run -dit --name retask-acme --restart unless-stopped \
+  -e NWEB_API_KEY \
+  -e NWEB_WORKSPACE_ID=<workspace-id> \
+  -e RETASK_SANDBOX_ID=<sandbox-id> \
+  -v "$PWD":/home/retask \
+  ghcr.io/nwebxyz/retask-vm:latest
+```
+
+For a ~0.1 GB image with just the CLI, git, `gh` and `glab`, use `ghcr.io/nwebxyz/retask-vm:slim`.
+See [`docker/README.md`](docker/README.md) for what's inside, customizing and tags.
+
 ### Build from source
 
 ```bash
