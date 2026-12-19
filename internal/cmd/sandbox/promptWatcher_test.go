@@ -32,47 +32,23 @@ func TestNormalize(t *testing.T) {
 	}
 }
 
-func TestDefaultPromptRules_MatchesNormalizedTrustOption(t *testing.T) {
-	// The rendered trust-option line, as the emulator would surface it. Both the
-	// current (unnumbered) and the historical (numbered) forms must match.
-	for _, line := range []string{"  Yes, I trust this folder", "❯ 1. Yes, I trust this folder"} {
-		norm := normalize([]byte(line))
-		rules := defaultPromptRules()
-		assert.NotEmpty(t, rules)
-		for _, r := range rules {
-			if r.name == "claude-trust" {
-				assert.True(t, strings.Contains(norm, r.match),
-					"claude-trust match %q not found in %q", r.match, norm)
-				assert.True(t, strings.Contains(norm, r.accept),
-					"claude-trust accept %q not found in %q", r.accept, norm)
+func TestDefaultPromptRules_DetectTrustDialogs(t *testing.T) {
+	tests := []struct{ text, want string }{
+		{"Do you trust the files in this folder?", "claude-trust"},
+		{"Trust this folder?", "claude-trust"},
+		{"❯ 1. Yes, I trust this folder", "claude-trust"},
+		{"  Yes, I trust this\r\n  folder", "claude-trust"},
+		{"Do you trust the contents of this directory? Working with untrusted contents", "codex-trust"},
+		{"WARNING: Claude Code running in Bypass Permissions mode", ""},
+	}
+	for _, tc := range tests {
+		got := ""
+		for _, r := range defaultPromptRules() {
+			if r.match.MatchString(normalize([]byte(tc.text))) {
+				got += r.name
 			}
 		}
-	}
-}
-
-func TestDefaultPromptRules_MatchesNormalizedCodexOption(t *testing.T) {
-	headline := normalize([]byte(
-		"Do you trust the contents of this directory? Working with untrusted " +
-			"contents comes with higher risk of prompt injection."))
-	for _, r := range defaultPromptRules() {
-		if r.name == "codex-trust" {
-			assert.True(t, strings.Contains(headline, r.match),
-				"codex-trust match %q not found in %q", r.match, headline)
-		}
-	}
-
-	// The rendered option line, as the emulator would surface it, regardless of
-	// which row currently holds focus.
-	for _, line := range []string{"  1. Yes, continue", "› 1. Yes, continue"} {
-		norm := normalize([]byte(line))
-		rules := defaultPromptRules()
-		assert.NotEmpty(t, rules)
-		for _, r := range rules {
-			if r.name == "codex-trust" {
-				assert.True(t, strings.Contains(norm, r.accept),
-					"codex-trust accept %q not found in %q", r.accept, norm)
-			}
-		}
+		assert.Equal(t, tc.want, got, "text=%q", tc.text)
 	}
 }
 
@@ -286,6 +262,97 @@ func TestPromptWatcher_GivesUpAfterBoundedNavigation(t *testing.T) {
 	assert.Equal(t, maxFocusSteps, strings.Count(stdin.String(), "\x1b[B"), "navigation is bounded")
 }
 
+// The numbered cases are wordings taken from real Claude Code releases; the rest
+// are rewordings a future release could plausibly ship. All must be accepted,
+// whichever option comes first and whatever the headline says.
+func TestPromptWatcher_AcceptsClaudeTrustWordings(t *testing.T) {
+	safetyCheck := "Quick safety check: Is this a project you created or one you trust?"
+	tests := []struct {
+		name    string
+		header  []string
+		options []string
+		want    string
+	}{
+		{"2.0 proceed", []string{"Do you trust the files in this folder?", "", "/tmp/session", ""},
+			[]string{"1. Yes, proceed", "2. No, exit"}, "1. Yes, proceed"},
+		{"2.1.90 numbered, affirmative first", []string{safetyCheck, ""},
+			[]string{"1. Yes, I trust this folder", "2. No, exit"}, "1. Yes, I trust this folder"},
+		{"2.1.341 cancel first", []string{safetyCheck, ""},
+			[]string{"No, exit", "Yes, I trust this folder"}, "Yes, I trust this folder"},
+		{"2.1.353 headline repeats the option", []string{"Trust this folder?", "", "/tmp/session", ""},
+			[]string{"No, exit", "Yes, I trust this folder"}, "Yes, I trust this folder"},
+		{"headline directly above the menu", []string{"Trust this folder?"},
+			[]string{"No, exit", "Yes, I trust this folder"}, "Yes, I trust this folder"},
+		{"reworded affirmative", []string{"Trust this folder?", ""},
+			[]string{"No, exit", "Yes, continue"}, "Yes, continue"},
+		{"reworded decline", []string{"Trust this folder?", ""},
+			[]string{"No, cancel", "Yes, I trust this folder"}, "Yes, I trust this folder"},
+		{"affirmative without yes", []string{"Trust this workspace?", ""},
+			[]string{"Exit", "Trust this workspace"}, "Trust this workspace"},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			sel := &fakeSelect{header: tc.header, options: tc.options}
+			w := newPromptWatcher(sel.Screen, sel, ruleNamed("claude-trust"), time.Millisecond, 200*time.Millisecond, nil)
+
+			w.Run(context.Background())
+
+			assert.Equal(t, tc.want, sel.Confirmed())
+		})
+	}
+}
+
+// Claude Code 2.0.0 and older draw the dialog inside a box, so the focus marker is
+// not the first glyph on its line.
+func TestPromptWatcher_AcceptsBoxedClaudeTrustDialog(t *testing.T) {
+	stdin := &lockedBuffer{}
+	boxed := func() []string {
+		return []string{
+			"╭──────────────────────────────────────────╮",
+			"│ Do you trust the files in this folder?   │",
+			"│                                          │",
+			"│ ❯ 1. Yes, proceed                        │",
+			"│   2. No, exit                            │",
+			"│                                          │",
+			"╰──────────────────────────────────────────╯",
+			"   Enter to confirm · Esc to exit",
+		}
+	}
+	w := newPromptWatcher(boxed, stdin, ruleNamed("claude-trust"), time.Millisecond, 200*time.Millisecond, nil)
+
+	w.Run(context.Background())
+
+	assert.Equal(t, keyConfirm, stdin.String())
+}
+
+// Accepting the wrong menu grants something nobody approved, so menus that are
+// not the folder-trust dialog must receive no keystrokes, even while text about
+// trusting a folder (e.g. the session's own seed prompt) is on screen.
+func TestPromptWatcher_LeavesOtherMenusAlone(t *testing.T) {
+	seed := "> Fix the dialog: Trust this folder? Do you trust the contents of this directory?"
+	tests := []struct {
+		name    string
+		header  []string
+		options []string
+	}{
+		{"tool permission", []string{seed, "", "Bash command", "  rm -rf build", "", "Do you want to proceed?"},
+			[]string{"1. Yes", "2. Yes, and don't ask again for: rm", "3. No, and tell Claude what to do differently"}},
+		{"bypass permissions warning", []string{"WARNING: Claude Code running in Bypass Permissions mode", ""},
+			[]string{"No, exit", "Yes, I accept"}},
+		{"agent input line", []string{seed, ""}, []string{"Yes please, also update the docs"}},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			sel := &fakeSelect{header: tc.header, options: tc.options}
+			w := newPromptWatcher(sel.Screen, sel, defaultPromptRules(), time.Millisecond, 60*time.Millisecond, nil)
+
+			w.Run(context.Background())
+
+			assert.Empty(t, sel.Keys())
+		})
+	}
+}
+
 // --- promptWatcher: focus-aware acceptance (Codex) ---
 
 func TestPromptWatcher_Codex_ConfirmsWithoutMovingWhenAffirmativeFocused(t *testing.T) {
@@ -421,20 +488,18 @@ func TestPromptWatcher_LogsGiveUpWithoutConfirming(t *testing.T) {
 
 // --- promptWatcher: falls back to the human ---
 
-// headlineRule detects the dialog by its headline but accepts an option label
-// that is not on screen — the shape of a future agent release renaming its
-// affirmative option.
-func headlineRule() []rule {
-	return []rule{{
-		name:   "renamed-option",
-		match:  "quick safety check",
-		accept: "some option label that does not exist",
-	}}
+// renamedTrustSelect is a trust dialog whose affirmative option has a label the
+// watcher does not recognise — the shape of a future agent release renaming it.
+func renamedTrustSelect() *fakeSelect {
+	return &fakeSelect{
+		header:  []string{"Trust this folder?", ""},
+		options: []string{"No, exit", "Open it"},
+	}
 }
 
 func TestPromptWatcher_LeavesPromptUntouchedWhenAcceptOptionMissing(t *testing.T) {
-	sel := currentTrustSelect()
-	w := newPromptWatcher(sel.Screen, sel, headlineRule(), 2*time.Millisecond, 60*time.Millisecond, nil)
+	sel := renamedTrustSelect()
+	w := newPromptWatcher(sel.Screen, sel, ruleNamed("claude-trust"), 2*time.Millisecond, 60*time.Millisecond, nil)
 
 	w.Run(context.Background())
 
@@ -445,14 +510,14 @@ func TestPromptWatcher_LeavesPromptUntouchedWhenAcceptOptionMissing(t *testing.T
 func TestPromptWatcher_LogsWhenPromptLeftForHuman(t *testing.T) {
 	var logBuf bytes.Buffer
 	log := slog.New(slog.NewTextHandler(&logBuf, nil))
-	sel := currentTrustSelect()
-	w := newPromptWatcher(sel.Screen, sel, headlineRule(), 2*time.Millisecond, 60*time.Millisecond, log)
+	sel := renamedTrustSelect()
+	w := newPromptWatcher(sel.Screen, sel, ruleNamed("claude-trust"), 2*time.Millisecond, 60*time.Millisecond, log)
 
 	w.Run(context.Background())
 
 	assert.Contains(t, logBuf.String(), "prompt_left_for_human",
 		"operators are told a prompt needs a manual answer")
-	assert.Contains(t, logBuf.String(), "renamed-option", "the unanswered rule is named")
+	assert.Contains(t, logBuf.String(), "claude-trust", "the unanswered rule is named")
 }
 
 func TestPromptWatcher_LogsPromptLeftForHumanAfterGivingUpNavigating(t *testing.T) {
