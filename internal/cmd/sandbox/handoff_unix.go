@@ -3,6 +3,7 @@
 package sandbox
 
 import (
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -91,6 +92,11 @@ func readHandoff(sandboxID string) (resume *handoffResume, present bool, err err
 		// Never treat stdin/stdout/stderr (or garbage) as the state.
 		return nil, true, fmt.Errorf("hand-over: invalid %s=%q", handoffEnv, v)
 	}
+	if err := checkHandoffFD(fd); err != nil {
+		// Not a hand-over (a stale or hand-set variable): leave the fd and
+		// every inherited terminal alone, and start normally.
+		return nil, true, fmt.Errorf("hand-over: %s=%d: %w", handoffEnv, fd, err)
+	}
 	syscall.CloseOnExec(fd)
 	f := os.NewFile(uintptr(fd), "retask-handoff")
 	defer f.Close() //nolint:errcheck
@@ -109,6 +115,26 @@ func readHandoff(sandboxID string) (resume *handoffResume, present bool, err err
 		resume.PTYs[s.ID] = os.NewFile(uintptr(s.FD), "pty-"+s.ID)
 	}
 	return resume, true, nil
+}
+
+// checkHandoffFD reports whether fd can be a state file written by
+// writeHandoffFile: a regular file of this user's with no name left on disk.
+// Anything else (a pipe, a terminal, a file someone else could have prepared)
+// is not read: reading a pipe could block startup forever.
+func checkHandoffFD(fd int) (err error) {
+	var st unix.Stat_t
+	if err := unix.Fstat(fd, &st); err != nil {
+		return err
+	}
+	switch {
+	case st.Mode&unix.S_IFMT != unix.S_IFREG:
+		return errors.New("not a regular file")
+	case st.Nlink != 0:
+		return errors.New("file still has a name on disk")
+	case st.Uid != uint32(os.Getuid()): //nolint:gosec
+		return errors.New("file owned by another user")
+	}
+	return nil
 }
 
 // closeInheritedTerminals closes every terminal fd above stderr and makes

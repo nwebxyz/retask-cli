@@ -83,6 +83,68 @@ func TestReadHandoffRejectsStdioAndGarbage(t *testing.T) {
 	}
 }
 
+// unlinkedFileWith returns an open, already-unlinked temp file holding
+// content, positioned at the start: what writeHandoffFile produces.
+func unlinkedFileWith(t *testing.T, content []byte) (f *os.File) {
+	t.Helper()
+	f, err := os.CreateTemp("", "handoff-test-*")
+	require.NoError(t, err)
+	require.NoError(t, os.Remove(f.Name()))
+	_, err = f.Write(content)
+	require.NoError(t, err)
+	_, err = f.Seek(0, 0)
+	require.NoError(t, err)
+	return f
+}
+
+// A stale or hand-set variable can name any fd this process inherited. Only
+// an unlinked regular file of our own can be a hand-over; anything else is
+// left alone: not read (a pipe would block startup forever), not closed, and
+// no inherited terminal is closed on its account.
+func TestReadHandoffIgnoresFdThatIsNotAStateFile(t *testing.T) {
+	ptmx, pts, err := pty.Open() // an inherited terminal above stderr
+	require.NoError(t, err)
+	defer ptmx.Close()
+	defer pts.Close()
+
+	r, w, err := os.Pipe() // nothing will ever be written to it
+	require.NoError(t, err)
+	defer r.Close()
+	defer w.Close()
+
+	linked, err := os.CreateTemp(t.TempDir(), "state")
+	require.NoError(t, err)
+	defer linked.Close()
+	require.NoError(t, encodeHandoff(linked, sampleHandoffState()))
+	_, err = linked.Seek(0, 0)
+	require.NoError(t, err)
+
+	for name, f := range map[string]*os.File{"pipe": r, "linked file": linked} {
+		t.Setenv(handoffEnv, strconv.Itoa(int(f.Fd())))
+		type result struct {
+			present bool
+			err     error
+		}
+		done := make(chan result, 1)
+		go func() {
+			_, present, err := readHandoff("sb-1")
+			done <- result{present, err}
+		}()
+		select {
+		case res := <-done:
+			assert.True(t, res.present, name)
+			assert.Error(t, res.err, name)
+		case <-time.After(2 * time.Second):
+			_ = w.Close() // unblock the stuck reader
+			t.Fatalf("%s: readHandoff blocked reading an fd that is not a state file", name)
+		}
+		_, ferr := unix.FcntlInt(f.Fd(), unix.F_GETFD, 0)
+		assert.NoError(t, ferr, "%s: an fd that is not ours must not be closed", name)
+		_, terr := unix.FcntlInt(ptmx.Fd(), unix.F_GETFD, 0)
+		assert.NoError(t, terr, "%s: no inherited terminal may be closed on its account", name)
+	}
+}
+
 func TestReadHandoffUnsetsEnv(t *testing.T) {
 	t.Setenv(handoffEnv, "abc")
 	_, _, _ = readHandoff("sb-1")
@@ -261,10 +323,9 @@ func handoffHelperBadState(t *testing.T) {
 	ptmx, pts, err := pty.Open()
 	require.NoError(t, err)
 	defer pts.Close()
-	r, w, err := os.Pipe()
-	require.NoError(t, err)
-	_, _ = w.Write([]byte("not a hand-over"))
-	require.NoError(t, w.Close())
+	// A state file of ours (unlinked, owned by us) whose content is unreadable,
+	// as from a corrupt write or an unknown future format.
+	r := unlinkedFileWith(t, []byte("not a hand-over"))
 	other, err := os.CreateTemp(t.TempDir(), "x") // an open fd that is not a terminal
 	require.NoError(t, err)
 	t.Setenv(handoffEnv, strconv.Itoa(int(r.Fd())))
