@@ -359,7 +359,9 @@ Environment:
 			var restartMode atomic.Int32
 			if autoUpgradeOn {
 				preflight := func() error {
-					exe, err := os.Executable()
+					// The path this process started from: after Stage it
+					// holds the new release (see startupExecutable).
+					exe, err := startupExecutable, startupExecutableErr
 					if err != nil {
 						return err
 					}

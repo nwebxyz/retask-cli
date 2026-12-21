@@ -198,8 +198,16 @@ func (c *autoUpgradeChecker) logWarn(msg string, args ...any) {
 // restartSelf so the argv/env construction can be unit-tested independent of
 // the platform-specific restart mechanism (execve on Unix, spawn+exit on
 // Windows — see restart_unix.go / restart_windows.go).
+// startupExecutable is this binary's path, resolved once as the process
+// starts, before any upgrade can touch the file. It must not be re-resolved
+// later: on Linux os.Executable re-reads /proc/self/exe, which follows the
+// running inode, so once Stage has renamed the running binary aside it names
+// the backup (and, after Commit removes that, a file that no longer exists).
+// It is a var so tests can point it elsewhere.
+var startupExecutable, startupExecutableErr = os.Executable()
+
 func restartArgv() (path string, argv []string, env []string, err error) {
-	path, err = os.Executable()
+	path, err = startupExecutable, startupExecutableErr
 	if err != nil {
 		return "", nil, nil, fmt.Errorf("auto-upgrade: locate running binary: %w", err)
 	}

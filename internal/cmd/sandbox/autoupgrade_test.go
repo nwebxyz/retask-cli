@@ -238,3 +238,18 @@ func TestHasActiveSessionsReportsAnyLiveSession(t *testing.T) {
 	sm.sessions["sess-a"] = &sessionEntry{}
 	assert.True(t, sm.HasActiveSessions(), "one live session is enough to count as active")
 }
+
+// The restart and hand-over exec must use the path this binary was started
+// from. On Linux os.Executable re-reads /proc/self/exe, which follows the
+// running inode: once Stage renames the running binary aside, it names the
+// backup, which Commit then deletes.
+func TestRestartArgvUsesPathResolvedAtStartup(t *testing.T) {
+	saved := startupExecutable
+	t.Cleanup(func() { startupExecutable = saved })
+	startupExecutable = "/opt/retask/bin/retask"
+
+	path, argv, _, err := restartArgv()
+	require.NoError(t, err)
+	assert.Equal(t, "/opt/retask/bin/retask", path)
+	assert.Equal(t, "/opt/retask/bin/retask", argv[0])
+}
