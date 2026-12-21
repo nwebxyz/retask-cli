@@ -313,7 +313,10 @@ Environment:
 			// a Ctrl-C, then re-execs into the new version on the way out.
 			var restartRequested atomic.Bool
 			if autoUpgradeOn {
-				checker := newAutoUpgradeChecker(autoUpgradeInterval, sm.HasActiveSessions, logger, func() {
+				// Hand-over is not wired into connect yet: an unsupported
+				// pre-flight keeps running sessions on the current version.
+				noHandoff := func() error { return errHandoffUnsupported }
+				checker := newAutoUpgradeChecker(autoUpgradeInterval, sm.HasActiveSessions, sm.sessionsStarting, noHandoff, logger, func(bool) {
 					restartRequested.Store(true)
 					stop()
 				})

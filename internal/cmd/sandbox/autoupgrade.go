@@ -39,76 +39,143 @@ func parseAutoUpgrade(s string) (interval time.Duration, enabled bool, err error
 	return d, true, nil
 }
 
-// autoUpgradeChecker periodically checks for a newer retask release while
-// connect is running. A newer release is only applied when no session is
-// active locally — upgrading mid-session would replace the binary out from
-// under a running agent's supervising process, so an update found while
-// sessions are active is deferred to the next check instead.
-//
-// checkLatest and upgrade are fields, not direct calls into the upgrade
-// package, so tests can fake both the network call and the binary patch.
-type autoUpgradeChecker struct {
-	interval          time.Duration
-	hasActiveSessions func() bool
-	logger            *slog.Logger // may be nil
-	checkLatest       func() (latest string, upToDate bool, err error)
-	upgrade           func() (didUpgrade bool, err error)
-	// onUpgraded is called once a new binary has been applied to disk. It
-	// signals the caller to wind down and restart into the new version.
-	onUpgraded func()
+// autoUpgradeRetryInterval is how soon a check deferred because a session is
+// still starting runs again: session creation takes seconds to minutes, so a
+// full --auto-upgrade interval would be far too long to wait.
+const autoUpgradeRetryInterval = 30 * time.Second
+
+// stagedUpgrade is a release already written over the running binary that
+// can still be undone; *upgrade.Swap satisfies it.
+type stagedUpgrade interface {
+	Commit() error
+	Rollback() error
 }
 
-func newAutoUpgradeChecker(interval time.Duration, hasActiveSessions func() bool, logger *slog.Logger, onUpgraded func()) *autoUpgradeChecker {
+// stagedFrom adapts upgrade.Stage's result to stagedUpgrade, keeping "already
+// up to date" a nil interface rather than an interface holding a nil *Swap.
+func stagedFrom(s *upgrade.Swap, err error) (staged stagedUpgrade, rerr error) {
+	if s == nil {
+		return nil, err
+	}
+	return s, err
+}
+
+// autoUpgradeChecker periodically checks for a newer retask release while
+// connect is running, and applies it whether or not sessions are running:
+//
+//   - With no live session, it restarts into the new release as before.
+//   - With live sessions, it first runs the new binary's handoff-check. If that
+//     passes, connect hands the running sessions over to the new release
+//     across execve (see handOver); if not, the old binary is put back and the
+//     sessions stay where they are.
+//   - While a session is still being created it waits, and checks again after
+//     retryInterval: a half-created session cannot be handed over.
+//
+// The checks and actions are fields, not direct calls, so tests can fake them.
+type autoUpgradeChecker struct {
+	interval          time.Duration
+	retryInterval     time.Duration
+	hasActiveSessions func() bool
+	sessionsStarting  func() bool
+	logger            *slog.Logger // may be nil
+	checkLatest       func() (latest string, upToDate bool, err error)
+	// stage applies the latest release, keeping the old binary for a
+	// rollback; nil when already up to date.
+	stage func() (swap stagedUpgrade, err error)
+	// preflight checks the staged binary can take the running sessions over.
+	preflight func() error
+	// onUpgraded is called once the new binary is committed. handoff says
+	// whether connect must hand its sessions over rather than stop them.
+	onUpgraded func(handoff bool)
+}
+
+func newAutoUpgradeChecker(interval time.Duration, hasActiveSessions, sessionsStarting func() bool, preflight func() error, logger *slog.Logger, onUpgraded func(handoff bool)) *autoUpgradeChecker {
 	return &autoUpgradeChecker{
 		interval:          interval,
+		retryInterval:     autoUpgradeRetryInterval,
 		hasActiveSessions: hasActiveSessions,
+		sessionsStarting:  sessionsStarting,
 		logger:            logger,
 		checkLatest:       upgrade.CheckLatestVersion,
-		upgrade:           upgrade.Run,
+		stage:             func() (stagedUpgrade, error) { return stagedFrom(upgrade.Stage()) },
+		preflight:         preflight,
 		onUpgraded:        onUpgraded,
 	}
 }
 
-// Run checks every interval until ctx is cancelled. Unlike the retention
-// sweeper, it does not also check immediately at startup: connect's caller
-// already runs the upgrade as an explicit first step before this loop starts.
+// Run checks every interval until ctx is cancelled, or after retryInterval
+// when a check was deferred. Unlike the retention sweeper, it does not also
+// check immediately at startup: connect's caller already runs the upgrade as
+// an explicit first step before this loop starts.
 func (c *autoUpgradeChecker) Run(ctx context.Context) {
-	t := time.NewTicker(c.interval)
-	defer t.Stop()
+	wait := c.interval
 	for {
+		t := time.NewTimer(wait)
 		select {
 		case <-ctx.Done():
+			t.Stop()
 			return
 		case <-t.C:
-			c.once()
+		}
+		if c.once() {
+			wait = c.retryInterval
+		} else {
+			wait = c.interval
 		}
 	}
 }
 
-func (c *autoUpgradeChecker) once() {
+// once runs one check. retrySoon asks Run to check again after retryInterval
+// instead of a full interval.
+func (c *autoUpgradeChecker) once() (retrySoon bool) {
 	latest, upToDate, err := c.checkLatest()
 	if err != nil {
 		c.logWarn("auto_upgrade_check_failed", "error", err)
-		return
+		return false
 	}
 	if upToDate {
-		return
+		return false
 	}
-	if c.hasActiveSessions() {
-		c.logInfo("auto_upgrade_deferred", "latest", latest, "reason", "active sessions")
-		return
+	if c.sessionsStarting() {
+		c.logInfo("auto_upgrade_deferred", "latest", latest, "reason", "session starting")
+		return true
 	}
-	didUpgrade, err := c.upgrade()
+	swap, err := c.stage()
 	if err != nil {
 		c.logWarn("auto_upgrade_failed", "latest", latest, "error", err)
-		return
+		return false
 	}
-	if !didUpgrade {
-		return
+	if swap == nil {
+		return false
 	}
-	c.logInfo("auto_upgrade_applied", "version", latest)
+	// A session may have arrived during the download. Undo, so the binary on
+	// disk keeps matching the running version, and come back soon.
+	if c.sessionsStarting() {
+		c.rollback(swap, latest)
+		c.logInfo("auto_upgrade_deferred", "latest", latest, "reason", "session starting")
+		return true
+	}
+	handoff := c.hasActiveSessions()
+	if handoff {
+		if err := c.preflight(); err != nil {
+			rerr := swap.Rollback()
+			c.logWarn("auto_upgrade_handoff_unsupported", "latest", latest, "error", err, "rollback_error", rerr)
+			return false
+		}
+	}
+	if err := swap.Commit(); err != nil {
+		c.logWarn("auto_upgrade_commit_failed", "latest", latest, "error", err)
+	}
+	c.logInfo("auto_upgrade_applied", "version", latest, "handoff", handoff)
 	if c.onUpgraded != nil {
-		c.onUpgraded()
+		c.onUpgraded(handoff)
+	}
+	return false
+}
+
+func (c *autoUpgradeChecker) rollback(swap stagedUpgrade, latest string) {
+	if err := swap.Rollback(); err != nil {
+		c.logWarn("auto_upgrade_rollback_failed", "latest", latest, "error", err)
 	}
 }
 

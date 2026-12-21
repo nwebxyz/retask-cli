@@ -1,8 +1,11 @@
 package sandbox
 
 import (
+	"context"
+	"errors"
 	"fmt"
 	"os"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -63,65 +66,154 @@ func TestConnectAutoUpgradeFlagDefault(t *testing.T) {
 
 // --- autoUpgradeChecker.once() ---
 
-func TestAutoUpgradeOnceAppliesWhenNoActiveSessions(t *testing.T) {
-	upgradeCalled := false
-	onUpgradedCalled := false
-	c := &autoUpgradeChecker{
-		hasActiveSessions: func() bool { return false },
-		checkLatest:       func() (string, bool, error) { return "9.9.9", false, nil },
-		upgrade: func() (bool, error) {
-			upgradeCalled = true
-			return true, nil
-		},
-		onUpgraded: func() { onUpgradedCalled = true },
-	}
-	c.once()
-	assert.True(t, upgradeCalled, "a newer release with no active sessions must be applied")
-	assert.True(t, onUpgradedCalled, "onUpgraded must fire once the binary is patched")
+// fakeStaged records what the checker did with a staged release.
+type fakeStaged struct{ committed, rolledBack bool }
+
+func (f *fakeStaged) Commit() error   { f.committed = true; return nil }
+func (f *fakeStaged) Rollback() error { f.rolledBack = true; return nil }
+
+// checkerProbe is a checker wired to fakes: a newer release is available, no
+// session is active or starting, the pre-flight passes. Tests flip what they
+// need and read back what happened.
+type checkerProbe struct {
+	c              *autoUpgradeChecker
+	staged         *fakeStaged
+	stageCalls     int
+	preflightCalls int
+	upgraded       []bool // handoff flag of each onUpgraded call
 }
 
-func TestAutoUpgradeOnceDefersWhenSessionsActive(t *testing.T) {
-	upgradeCalled := false
-	c := &autoUpgradeChecker{
-		hasActiveSessions: func() bool { return true },
+func newCheckerProbe(t *testing.T) *checkerProbe {
+	t.Helper()
+	p := &checkerProbe{staged: &fakeStaged{}}
+	p.c = &autoUpgradeChecker{
+		interval:          time.Hour,
+		retryInterval:     autoUpgradeRetryInterval,
+		hasActiveSessions: func() bool { return false },
+		sessionsStarting:  func() bool { return false },
 		checkLatest:       func() (string, bool, error) { return "9.9.9", false, nil },
-		upgrade: func() (bool, error) {
-			upgradeCalled = true
-			return true, nil
+		stage: func() (stagedUpgrade, error) {
+			p.stageCalls++
+			return p.staged, nil
 		},
-		onUpgraded: func() { t.Fatal("onUpgraded must not fire while a session is active") },
+		preflight: func() error {
+			p.preflightCalls++
+			return nil
+		},
+		onUpgraded: func(handoff bool) { p.upgraded = append(p.upgraded, handoff) },
 	}
-	c.once()
-	assert.False(t, upgradeCalled, "must not download/apply while a session is active")
+	return p
+}
+
+func TestAutoUpgradeOnceRestartsPlainWhenNoActiveSessions(t *testing.T) {
+	p := newCheckerProbe(t)
+
+	assert.False(t, p.c.once())
+	assert.Equal(t, 0, p.preflightCalls, "with no session to hand over, restart exactly as before")
+	assert.True(t, p.staged.committed)
+	assert.Equal(t, []bool{false}, p.upgraded, "a plain restart")
+}
+
+func TestAutoUpgradeOnceHandsOffWhenSessionsActive(t *testing.T) {
+	p := newCheckerProbe(t)
+	p.c.hasActiveSessions = func() bool { return true }
+
+	assert.False(t, p.c.once())
+	assert.Equal(t, 1, p.preflightCalls, "the new binary must prove it can take the sessions over")
+	assert.True(t, p.staged.committed)
+	assert.Equal(t, []bool{true}, p.upgraded, "running sessions no longer block the upgrade: hand them over")
+}
+
+func TestAutoUpgradeOnceRollsBackWhenPreflightFails(t *testing.T) {
+	p := newCheckerProbe(t)
+	p.c.hasActiveSessions = func() bool { return true }
+	p.c.preflight = func() error { return errors.New("exit status 1") }
+
+	assert.False(t, p.c.once(), "an unusable release is not retried before the next interval")
+	assert.True(t, p.staged.rolledBack, "the old binary must go back in place")
+	assert.False(t, p.staged.committed)
+	assert.Empty(t, p.upgraded, "sessions stay with the current version")
+}
+
+func TestAutoUpgradeOnceDefersWhileSessionStarting(t *testing.T) {
+	p := newCheckerProbe(t)
+	p.c.sessionsStarting = func() bool { return true }
+
+	assert.True(t, p.c.once(), "retry soon, not a full interval later")
+	assert.Equal(t, 0, p.stageCalls, "a session mid-creation cannot be handed over: do not even download")
+	assert.Empty(t, p.upgraded)
+}
+
+func TestAutoUpgradeOnceRollsBackWhenSessionStartsDuringDownload(t *testing.T) {
+	p := newCheckerProbe(t)
+	calls := 0
+	p.c.sessionsStarting = func() bool {
+		calls++
+		return calls > 1 // idle before the download, a session arrived during it
+	}
+
+	assert.True(t, p.c.once())
+	assert.True(t, p.staged.rolledBack, "the binary on disk must keep matching the running version")
+	assert.Empty(t, p.upgraded)
+}
+
+func TestAutoUpgradeOnceNoopsWhenStageFindsNothing(t *testing.T) {
+	p := newCheckerProbe(t)
+	p.c.stage = func() (stagedUpgrade, error) { return nil, nil }
+
+	assert.False(t, p.c.once())
+	assert.Empty(t, p.upgraded)
 }
 
 func TestAutoUpgradeOnceNoopsWhenAlreadyUpToDate(t *testing.T) {
-	c := &autoUpgradeChecker{
-		hasActiveSessions: func() bool { t.Fatal("must not check sessions when already up to date"); return false },
-		checkLatest:       func() (string, bool, error) { return "1.0.0", true, nil },
-		upgrade:           func() (bool, error) { t.Fatal("must not upgrade when already up to date"); return false, nil },
-		onUpgraded:        func() { t.Fatal("must not restart when already up to date") },
-	}
-	c.once()
+	p := newCheckerProbe(t)
+	p.c.checkLatest = func() (string, bool, error) { return "1.0.0", true, nil }
+
+	assert.False(t, p.c.once())
+	assert.Equal(t, 0, p.stageCalls, "must not download when already up to date")
+	assert.Empty(t, p.upgraded)
 }
 
 func TestAutoUpgradeOnceSurvivesCheckError(t *testing.T) {
-	c := &autoUpgradeChecker{
-		hasActiveSessions: func() bool { t.Fatal("must not check sessions when the version check itself failed"); return false },
-		checkLatest:       func() (string, bool, error) { return "", false, fmt.Errorf("network down") },
-		upgrade:           func() (bool, error) { t.Fatal("must not upgrade when the version check failed"); return false, nil },
-	}
-	assert.NotPanics(t, c.once)
+	p := newCheckerProbe(t)
+	p.c.checkLatest = func() (string, bool, error) { return "", false, fmt.Errorf("network down") }
+
+	assert.NotPanics(t, func() { assert.False(t, p.c.once()) })
+	assert.Equal(t, 0, p.stageCalls)
 }
 
-func TestAutoUpgradeOnceSurvivesUpgradeError(t *testing.T) {
-	c := &autoUpgradeChecker{
-		hasActiveSessions: func() bool { return false },
-		checkLatest:       func() (string, bool, error) { return "9.9.9", false, nil },
-		upgrade:           func() (bool, error) { return false, fmt.Errorf("download failed") },
-		onUpgraded:        func() { t.Fatal("must not restart when the upgrade itself failed") },
+func TestAutoUpgradeOnceSurvivesStageError(t *testing.T) {
+	p := newCheckerProbe(t)
+	p.c.stage = func() (stagedUpgrade, error) { return nil, fmt.Errorf("download failed") }
+
+	assert.NotPanics(t, func() { assert.False(t, p.c.once()) })
+	assert.Empty(t, p.upgraded, "must not restart when the upgrade itself failed")
+}
+
+func TestStagedFromUpToDateIsNilInterface(t *testing.T) {
+	s, err := stagedFrom(nil, nil)
+	require.NoError(t, err)
+	assert.True(t, s == nil, "a nil *upgrade.Swap must not become a non-nil interface")
+}
+
+func TestAutoUpgradeRunRetriesSoonAfterDeferral(t *testing.T) {
+	var checks atomic.Int32
+	p := newCheckerProbe(t)
+	p.c.interval = 200 * time.Millisecond
+	p.c.retryInterval = 10 * time.Millisecond
+	p.c.sessionsStarting = func() bool { return true }
+	p.c.checkLatest = func() (string, bool, error) {
+		checks.Add(1)
+		return "9.9.9", false, nil
 	}
-	assert.NotPanics(t, c.once)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	go p.c.Run(ctx)
+
+	// First check at 200ms; each deferral re-checks 10ms later. Waiting the
+	// full interval instead would allow only one check before 400ms.
+	assert.Eventually(t, func() bool { return checks.Load() >= 3 }, 350*time.Millisecond, 5*time.Millisecond,
+		"a deferral must re-check after retryInterval, not a full interval")
 }
 
 // --- restartArgv ---
