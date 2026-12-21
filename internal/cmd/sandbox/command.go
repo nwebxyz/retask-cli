@@ -36,6 +36,7 @@ func NewCommand(gf *flags.Global) *cobra.Command {
 		newConnectCommand(gf),
 		newAttachCommand(gf),
 		newCleanupCommand(gf),
+		newHandoffCheckCommand(),
 	)
 	return cmd
 }
