@@ -332,7 +332,7 @@ func (sm *SessionManager) create(ctx context.Context, sessionID, token, name str
 	agCfg := sessionPtyConfig(sm.agentCfg, env, cols, rows)
 
 	sm.logInfo("session_starting", "session_id", sessionID, "name", name, "init_command", initCommand)
-	ag := agentfleet.NewPtyAgent([]string{"sh", "-c", shellCmd}, agCfg)
+	ag, hp := newSessionAgent([]string{"sh", "-c", shellCmd}, agCfg)
 	task := &agentfleet.BasicTask{TaskID: sessionID, TaskName: name, Cmd: initCommand}
 	r := agentfleet.NewRunner(task, ag, sm.fleetCfg, agCfg)
 	r.Start()
@@ -351,6 +351,10 @@ func (sm *SessionManager) create(ctx context.Context, sessionID, token, name str
 	// its output exists.
 	writer := newSessionWriter(ctx, wsConn, sm.sessionBufBytes)
 	entry := newSessionEntry(r, writer, wsConn, token, cols, rows)
+	entry.pty = hp
+	entry.name = name
+	entry.command = initCommand
+	entry.startedAt = time.Now()
 	r.SetOutput(writer)
 	sm.mu.Lock()
 	sm.sessions[sessionID] = entry
