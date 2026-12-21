@@ -299,3 +299,38 @@ and the hand-over is specific to retask. It can move into `agentfleet` later.
 - The exact names of the hidden subcommand and the hand-over variable.
 - The hand-over state encoding (JSON is fine).
 - How the integration test re-executes itself.
+
+## Amendments after the whole-branch review
+
+The implementation differs from the flow above in these points. Each one closes
+a gap the review found.
+
+- **Binary path.** The restart and pre-flight paths are resolved once, at
+  process start. On Linux, `os.Executable` re-reads `/proc/self/exe`, which
+  follows the inode that `Stage` renames aside.
+- **Pre-flight.** It runs
+  `handoff-check --format 1 -- <the running connect's command line>`. The new
+  binary parses that command line with its own command tree and runs connect's
+  validation, which now lives in a side-effect-free `PreRunE`. This invocation
+  is a contract with later releases.
+- **New sessions during an upgrade.** From before the pre-flight until the
+  restart, new sessions are held back. A held-back `new_session` waits:
+  - if the upgrade is called off, it starts;
+  - on restart, it is dropped, and the relay re-sends it to the new process
+    because it never established.
+  The upgrade is deferred if a session is mid-creation when the hold begins.
+- **Pausing reads.** A gate replaces the read deadline the "left to the
+  builder" list allowed. Readers wait in `poll(2)` with a wake pipe, and enter
+  `read(2)` only once output is waiting. Once every terminal reports ready, no
+  read can start, so the residual window between the last check and `execve`
+  is gone.
+- **Failure handling.**
+  - A session whose PTY is already closed is skipped.
+  - A state file that can't be written is retried without buffered output.
+  - The previous binary is kept, recorded in the state as `upgrade_backup`, and
+    the new process removes it after adopting the sessions.
+  - If the exec fails, the previous binary is rolled back and exec'd with the
+    same state.
+- **Stale variable.** `RETASK_SANDBOX_HANDOFF_FD` is honoured only if it names
+  an unlinked regular file owned by the current user. Anything else is left
+  alone: it is not read, and no fd is closed.
