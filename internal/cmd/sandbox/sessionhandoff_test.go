@@ -298,3 +298,101 @@ func TestAdoptedExitedSessionReapsAfterFinalLaneWait(t *testing.T) {
 	assert.Eventually(t, func() bool { return !sm.isActive("s-gone") }, 5*time.Second, 10*time.Millisecond,
 		"with no lane to flush to, the session is reaped after the wait")
 }
+
+// An adopted session whose agent exited keeps its entry while it waits for a
+// lane, but its PTY is closed after the drain grace. Handing over its dead fd
+// would make the exec fail and take every other agent down with it.
+func TestHandoffSnapshotSkipsClosedPTY(t *testing.T) {
+	sm := newReconnectTestManager(nil)
+	fp := newFakeHandoffPTY(t)
+	require.NoError(t, fp.file.Close())
+	e := newTestEntry(nil)
+	e.pty = fp
+	sm.sessions["s-dead"] = e
+
+	sessions, ptys, seqs, ready := sm.handoffSnapshot()
+	assert.Empty(t, sessions)
+	assert.Empty(t, ptys)
+	assert.NotContains(t, seqs, "s-dead")
+	assert.True(t, ready)
+}
+
+// handOverProbe runs handOver with the state write and the exec faked.
+type handOverProbe struct {
+	sm        *SessionManager
+	writes    int
+	execs     []handoffState
+	execErrs  []error // returned by successive execs; then errExecStop
+	rollbacks int
+}
+
+var errExecStop = errors.New("exec faked out")
+
+func newHandOverProbe(t *testing.T) *handOverProbe {
+	t.Helper()
+	p := &handOverProbe{sm: newReconnectTestManager(nil)}
+	fp := newFakeHandoffPTY(t)
+	w := newSessionWriter(context.Background(), nil, 1024)
+	_, _ = w.Write([]byte("scrollback"))
+	e := newSessionEntry(nil, w, nil, "tok", 80, 24)
+	e.pty = fp
+	p.sm.sessions["s"] = e
+
+	savedWrite, savedExec := writeHandoffState, execHandoff
+	t.Cleanup(func() { writeHandoffState, execHandoff = savedWrite, savedExec })
+	execHandoff = func(f *os.File, _ []*os.File) error {
+		st, err := decodeHandoff(f, "sb-1")
+		require.NoError(t, err)
+		_, _ = f.Seek(0, 0) // a retried exec hands over the same file
+		p.execs = append(p.execs, *st)
+		if len(p.execErrs) >= len(p.execs) {
+			return p.execErrs[len(p.execs)-1]
+		}
+		return errExecStop
+	}
+	return p
+}
+
+func (p *handOverProbe) run(rollback func() error) error {
+	return handOver(p.sm, handoffState{Format: handoffFormat, SandboxID: "sb-1"}, rollback, nil)
+}
+
+func TestHandOverRetriesWithoutBuffersWhenWriteFails(t *testing.T) {
+	p := newHandOverProbe(t)
+	writeHandoffState = func(s *handoffState) (*os.File, error) {
+		p.writes++
+		for _, sess := range s.Sessions {
+			if len(sess.Buffered) > 0 {
+				return nil, errors.New("no space left on device")
+			}
+		}
+		return writeHandoffFile(s)
+	}
+
+	assert.ErrorIs(t, p.run(nil), errExecStop)
+	require.Len(t, p.execs, 1, "a full disk must cost the scrollback, not the agents")
+	require.Len(t, p.execs[0].Sessions, 1)
+	assert.Empty(t, p.execs[0].Sessions[0].Buffered)
+	assert.Equal(t, "tok", p.execs[0].Sessions[0].Token)
+}
+
+func TestHandOverRollsBackAndExecsOldBinaryWhenExecFails(t *testing.T) {
+	p := newHandOverProbe(t)
+	p.execErrs = []error{errors.New("exec format error")}
+	rollback := func() error { p.rollbacks++; return nil }
+
+	assert.ErrorIs(t, p.run(rollback), errExecStop)
+	assert.Equal(t, 1, p.rollbacks, "put the running version back in place")
+	require.Len(t, p.execs, 2, "then hand the sessions to it instead")
+	assert.Equal(t, p.execs[0].Sessions, p.execs[1].Sessions)
+}
+
+func TestHandOverGivesUpWhenRollbackFails(t *testing.T) {
+	p := newHandOverProbe(t)
+	execErr := errors.New("exec format error")
+	p.execErrs = []error{execErr}
+
+	err := p.run(func() error { return errors.New("rename failed") })
+	assert.ErrorIs(t, err, execErr)
+	assert.Len(t, p.execs, 1, "never exec a binary that may be half rolled back")
+}

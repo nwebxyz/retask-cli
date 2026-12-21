@@ -338,6 +338,9 @@ Environment:
 			// good.
 			if resume != nil {
 				sm.adopt(ctx, resume)
+				// The sessions are here now: the previous binary, kept for a
+				// fallback exec, can go.
+				commitHandoffUpgrade(resume.State.UpgradeBackup, logger)
 			}
 
 			if retentionOn {
@@ -357,6 +360,10 @@ Environment:
 			// way out either restarts plainly (no sessions) or hands its
 			// running sessions over to the new version (see the exit path).
 			var restartMode atomic.Int32
+			// upgradeSwap is the staged release a hand-over still has to
+			// commit; written before restartMode, so the exit path, which
+			// reads restartMode first, sees it.
+			var upgradeSwap stagedUpgrade
 			if autoUpgradeOn {
 				preflight := func() error {
 					// The path this process started from: after Stage it
@@ -369,8 +376,9 @@ Environment:
 					defer cancel()
 					return preflightHandoff(pctx, exe)
 				}
-				checker := newAutoUpgradeChecker(autoUpgradeInterval, sm.HasActiveSessions, sm.sessionsStarting, preflight, logger, func(handoff bool) {
+				checker := newAutoUpgradeChecker(autoUpgradeInterval, sm.HasActiveSessions, sm.sessionsStarting, preflight, logger, func(handoff bool, swap stagedUpgrade) {
 					if handoff {
+						upgradeSwap = swap
 						restartMode.Store(restartHandoff)
 					} else {
 						restartMode.Store(restartPlain)
@@ -412,13 +420,19 @@ Environment:
 			case restartHandoff:
 				// Never StopAll here: the sessions keep running and go to the
 				// new version. handOver returns only if the exec failed.
-				err := handOver(sm, handoffState{
+				state := handoffState{
 					Format:      handoffFormat,
 					SandboxID:   sandboxID,
 					SandboxName: sandboxName,
 					WorkspaceID: workspaceID,
 					FromVersion: version.Version,
-				}, logger)
+				}
+				var rollback func() error
+				if upgradeSwap != nil {
+					state.UpgradeBackup = upgradeSwap.BackupPath()
+					rollback = upgradeSwap.Rollback
+				}
+				err := handOver(sm, state, rollback, logger)
 				logger.Error("auto_upgrade_handoff_failed", "error", err)
 				return err
 			case restartPlain:

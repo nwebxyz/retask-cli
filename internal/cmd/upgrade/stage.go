@@ -37,6 +37,9 @@ type Swap struct {
 	backup string // where the replaced binary is kept
 }
 
+// BackupPath is where the previous binary is kept until Commit or Rollback.
+func (s *Swap) BackupPath() string { return s.backup }
+
 // Commit keeps the new binary and deletes the old one.
 func (s *Swap) Commit() (err error) {
 	if err := os.Remove(s.backup); err != nil && !os.IsNotExist(err) {

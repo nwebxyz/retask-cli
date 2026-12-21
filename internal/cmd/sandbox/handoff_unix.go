@@ -117,6 +117,16 @@ func readHandoff(sandboxID string) (resume *handoffResume, present bool, err err
 	return resume, true, nil
 }
 
+// fdOpen reports whether f still holds an open file descriptor.
+func fdOpen(f *os.File) (open bool) {
+	fd := f.Fd()
+	if fd == ^uintptr(0) {
+		return false // already closed
+	}
+	_, err := unix.FcntlInt(fd, unix.F_GETFD, 0)
+	return err == nil
+}
+
 // checkHandoffFD reports whether fd can be a state file written by
 // writeHandoffFile: a regular file of this user's with no name left on disk.
 // Anything else (a pipe, a terminal, a file someone else could have prepared)

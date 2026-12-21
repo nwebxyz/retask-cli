@@ -49,6 +49,7 @@ const autoUpgradeRetryInterval = 30 * time.Second
 type stagedUpgrade interface {
 	Commit() error
 	Rollback() error
+	BackupPath() string
 }
 
 // stagedFrom adapts upgrade.Stage's result to stagedUpgrade, keeping "already
@@ -84,12 +85,14 @@ type autoUpgradeChecker struct {
 	stage func() (swap stagedUpgrade, err error)
 	// preflight checks the staged binary can take the running sessions over.
 	preflight func() error
-	// onUpgraded is called once the new binary is committed. handoff says
-	// whether connect must hand its sessions over rather than stop them.
-	onUpgraded func(handoff bool)
+	// onUpgraded is called once the new binary is in place. handoff says
+	// whether connect must hand its sessions over rather than stop them; then
+	// swap is not yet committed: the hand-over falls back to the previous
+	// binary if the exec fails, and the new process commits it.
+	onUpgraded func(handoff bool, swap stagedUpgrade)
 }
 
-func newAutoUpgradeChecker(interval time.Duration, hasActiveSessions, sessionsStarting func() bool, preflight func() error, logger *slog.Logger, onUpgraded func(handoff bool)) *autoUpgradeChecker {
+func newAutoUpgradeChecker(interval time.Duration, hasActiveSessions, sessionsStarting func() bool, preflight func() error, logger *slog.Logger, onUpgraded func(handoff bool, swap stagedUpgrade)) *autoUpgradeChecker {
 	return &autoUpgradeChecker{
 		interval:          interval,
 		retryInterval:     autoUpgradeRetryInterval,
@@ -162,13 +165,14 @@ func (c *autoUpgradeChecker) once() (retrySoon bool) {
 			c.logWarn("auto_upgrade_handoff_unsupported", "latest", latest, "error", err, "rollback_error", rerr)
 			return false
 		}
-	}
-	if err := swap.Commit(); err != nil {
+		// Not committed here: the hand-over falls back to the previous binary
+		// if the exec fails, and the new process commits once it has adopted.
+	} else if err := swap.Commit(); err != nil {
 		c.logWarn("auto_upgrade_commit_failed", "latest", latest, "error", err)
 	}
 	c.logInfo("auto_upgrade_applied", "version", latest, "handoff", handoff)
 	if c.onUpgraded != nil {
-		c.onUpgraded(handoff)
+		c.onUpgraded(handoff, swap)
 	}
 	return false
 }

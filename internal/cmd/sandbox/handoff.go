@@ -46,6 +46,10 @@ type handoffState struct {
 	FromVersion string           `json:"from_version"`
 	WrittenAt   time.Time        `json:"written_at"`
 	Sessions    []handoffSession `json:"sessions"`
+	// UpgradeBackup is the previous binary, kept beside the new one until the
+	// new process has adopted the sessions, so a failed exec can still fall
+	// back to it. The new process removes it (see commitHandoffUpgrade).
+	UpgradeBackup string `json:"upgrade_backup,omitempty"`
 }
 
 // handoffSession is one running session as handed over.

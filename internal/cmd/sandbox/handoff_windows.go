@@ -17,6 +17,8 @@ func execWithHandoff(_ *os.File, _ []*os.File) (err error) {
 	return errHandoffUnsupported
 }
 
+func fdOpen(f *os.File) (open bool) { return f != nil }
+
 // readHandoff never finds a hand-over on Windows: none is ever written.
 func readHandoff(_ string) (resume *handoffResume, present bool, err error) {
 	return nil, false, nil

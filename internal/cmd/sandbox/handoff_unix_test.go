@@ -340,3 +340,30 @@ func handoffHelperBadState(t *testing.T) {
 		PTYClosed: ptyErr != nil, PipeClosed: otherErr != nil,
 	}))
 }
+
+// The new process removes the previous binary only once it has adopted the
+// sessions (until then a failed exec can still fall back to it), and only a
+// backup named the way Stage names it, beside this binary.
+func TestCommitHandoffUpgradeRemovesOnlyTheBackup(t *testing.T) {
+	dir := t.TempDir()
+	exe := filepath.Join(dir, "retask")
+	backup := filepath.Join(dir, ".retask.old")
+	other := filepath.Join(dir, "notes.txt")
+	for _, f := range []string{exe, backup, other} {
+		require.NoError(t, os.WriteFile(f, []byte("x"), 0o600))
+	}
+	saved := startupExecutable
+	t.Cleanup(func() { startupExecutable = saved })
+	startupExecutable = exe
+
+	commitHandoffUpgrade(other, nil)
+	commitHandoffUpgrade(filepath.Join(t.TempDir(), ".retask.old"), nil)
+	assert.FileExists(t, other, "only the upgrade backup may be removed")
+
+	commitHandoffUpgrade(backup, nil)
+	assert.NoFileExists(t, backup)
+	assert.FileExists(t, exe)
+
+	commitHandoffUpgrade("", nil)     // no backup to remove: nothing happens
+	commitHandoffUpgrade(backup, nil) // already gone (a rolled-back hand-over): no error
+}

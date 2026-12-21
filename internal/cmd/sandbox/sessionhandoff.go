@@ -2,8 +2,10 @@ package sandbox
 
 import (
 	"context"
+	"errors"
 	"log/slog"
 	"os"
+	"path/filepath"
 	"sort"
 	"time"
 
@@ -23,6 +25,12 @@ const (
 	// finalLaneTimeout bounds how long an adopted session whose agent exited
 	// waits for a lane to deliver its last output before it is reaped anyway.
 	finalLaneTimeout = 2 * time.Minute
+)
+
+// Seams for tests.
+var (
+	writeHandoffState = writeHandoffFile
+	execHandoff       = execWithHandoff
 )
 
 // liveEntries returns a copy of the live session table.
@@ -93,11 +101,18 @@ func (sm *SessionManager) handoffSnapshot() (sessions []handoffSession, ptys []*
 		if e.pty == nil {
 			continue
 		}
+		f := e.pty.ptyFile()
+		if f == nil || !fdOpen(f) {
+			// An exited agent's PTY, closed after the drain grace (an adopted
+			// session waiting for a lane). Nothing is left to read, and a
+			// dead fd would make the exec fail for every other session.
+			sm.logWarn("handoff_session_skipped", "session_id", id, "reason", "PTY closed")
+			continue
+		}
 		seq, r := e.pty.handoffReadiness()
 		ready = ready && r
 		seqs[id] = seq
 		token, cols, rows := e.reconnectParams()
-		f := e.pty.ptyFile()
 		sessions = append(sessions, handoffSession{
 			ID:        id,
 			Name:      e.name,
@@ -221,7 +236,13 @@ func (sm *SessionManager) awaitFinalLane(ctx context.Context, entry *sessionEntr
 // is retaken. Once every terminal reports ready no read can start any more,
 // so output the agents print from then on stays in their PTYs for the next
 // process image.
-func handOver(sm *SessionManager, base handoffState, log *slog.Logger) (err error) {
+//
+// Once the readers are paused there is no way back, so every failure that
+// can be worked around is: a state file that cannot be written is retried
+// without the buffered output (losing scrollback rather than agents), and an
+// exec that fails puts the previous binary back (rollback, if non-nil) and
+// hands the sessions to it instead.
+func handOver(sm *SessionManager, base handoffState, rollback func() error, log *slog.Logger) (err error) {
 	logHandoff(log, slog.LevelInfo, "auto_upgrade_handoff_started", "sessions", len(sm.liveEntries()), "from", base.FromVersion)
 	sm.pauseForHandoff(handoffPauseTimeout)
 
@@ -235,7 +256,7 @@ func handOver(sm *SessionManager, base handoffState, log *slog.Logger) (err erro
 		state := base
 		state.WrittenAt = time.Now().UTC()
 		state.Sessions = sessions
-		f, err := writeHandoffFile(&state)
+		f, err := writeHandoffWithFallback(&state, log)
 		if err != nil {
 			return err
 		}
@@ -247,8 +268,72 @@ func handOver(sm *SessionManager, base handoffState, log *slog.Logger) (err erro
 			}
 			logHandoff(log, slog.LevelWarn, "auto_upgrade_handoff_unsettled", "attempts", attempt)
 		}
-		return execWithHandoff(f, ptys)
+		return execWithFallback(f, ptys, rollback, log)
 	}
+}
+
+// writeHandoffWithFallback writes the state; if that fails (TMPDIR full or
+// not writable: every session's buffer is in it) it retries without the
+// buffered output.
+func writeHandoffWithFallback(state *handoffState, log *slog.Logger) (f *os.File, err error) {
+	f, err = writeHandoffState(state)
+	if err == nil {
+		return f, nil
+	}
+	logHandoff(log, slog.LevelWarn, "auto_upgrade_handoff_write_failed", "error", err, "retry", "without buffered output")
+	lean := *state
+	lean.Sessions = make([]handoffSession, len(state.Sessions))
+	for i, s := range state.Sessions {
+		s.Buffered = nil
+		lean.Sessions[i] = s
+	}
+	return writeHandoffState(&lean)
+}
+
+// execWithFallback execs the new binary; if that fails, it puts the previous
+// binary back and execs that instead, with the same state and PTYs: the
+// running version reads its own format.
+func execWithFallback(f *os.File, ptys []*os.File, rollback func() error, log *slog.Logger) (err error) {
+	err = execHandoff(f, ptys)
+	if rollback == nil {
+		return err
+	}
+	logHandoff(log, slog.LevelError, "auto_upgrade_handoff_exec_failed", "error", err, "fallback", "previous binary")
+	if rerr := rollback(); rerr != nil {
+		logHandoff(log, slog.LevelError, "auto_upgrade_rollback_failed", "error", rerr)
+		return err
+	}
+	return execHandoff(f, ptys)
+}
+
+// commitHandoffUpgrade removes the previous binary that a hand-over kept for
+// a fallback, now that this process has adopted the sessions. It removes only
+// a backup named the way upgrade.Stage names it ("."+name+".old"), beside
+// this binary; one already gone (a rolled-back hand-over) is fine.
+func commitHandoffUpgrade(backup string, log *slog.Logger) {
+	if backup == "" {
+		return
+	}
+	exe := resolvePath(startupExecutable)
+	want := filepath.Join(filepath.Dir(exe), "."+filepath.Base(exe)+".old")
+	got := filepath.Join(resolvePath(filepath.Dir(backup)), filepath.Base(backup))
+	if got != want {
+		logHandoff(log, slog.LevelWarn, "auto_upgrade_backup_ignored", "path", backup, "expected", want)
+		return
+	}
+	if err := os.Remove(backup); err != nil && !errors.Is(err, os.ErrNotExist) {
+		logHandoff(log, slog.LevelWarn, "auto_upgrade_backup_remove_failed", "path", backup, "error", err)
+		return
+	}
+	logHandoff(log, slog.LevelInfo, "auto_upgrade_committed")
+}
+
+// resolvePath is p with symlinks resolved, or p cleaned if that fails.
+func resolvePath(p string) (resolved string) {
+	if r, err := filepath.EvalSymlinks(p); err == nil {
+		return r
+	}
+	return filepath.Clean(p)
 }
 
 func logHandoff(log *slog.Logger, level slog.Level, msg string, args ...any) {

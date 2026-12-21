@@ -69,8 +69,9 @@ func TestConnectAutoUpgradeFlagDefault(t *testing.T) {
 // fakeStaged records what the checker did with a staged release.
 type fakeStaged struct{ committed, rolledBack bool }
 
-func (f *fakeStaged) Commit() error   { f.committed = true; return nil }
-func (f *fakeStaged) Rollback() error { f.rolledBack = true; return nil }
+func (f *fakeStaged) Commit() error      { f.committed = true; return nil }
+func (f *fakeStaged) Rollback() error    { f.rolledBack = true; return nil }
+func (f *fakeStaged) BackupPath() string { return "/opt/retask/.retask.old" }
 
 // checkerProbe is a checker wired to fakes: a newer release is available, no
 // session is active or starting, the pre-flight passes. Tests flip what they
@@ -81,6 +82,7 @@ type checkerProbe struct {
 	stageCalls     int
 	preflightCalls int
 	upgraded       []bool // handoff flag of each onUpgraded call
+	swaps          []stagedUpgrade
 }
 
 func newCheckerProbe(t *testing.T) *checkerProbe {
@@ -100,7 +102,10 @@ func newCheckerProbe(t *testing.T) *checkerProbe {
 			p.preflightCalls++
 			return nil
 		},
-		onUpgraded: func(handoff bool) { p.upgraded = append(p.upgraded, handoff) },
+		onUpgraded: func(handoff bool, swap stagedUpgrade) {
+			p.upgraded = append(p.upgraded, handoff)
+			p.swaps = append(p.swaps, swap)
+		},
 	}
 	return p
 }
@@ -120,8 +125,9 @@ func TestAutoUpgradeOnceHandsOffWhenSessionsActive(t *testing.T) {
 
 	assert.False(t, p.c.once())
 	assert.Equal(t, 1, p.preflightCalls, "the new binary must prove it can take the sessions over")
-	assert.True(t, p.staged.committed)
+	assert.False(t, p.staged.committed, "keep the previous binary: a failed exec falls back to it, and the new process removes it")
 	assert.Equal(t, []bool{true}, p.upgraded, "running sessions no longer block the upgrade: hand them over")
+	assert.Equal(t, []stagedUpgrade{p.staged}, p.swaps, "the hand-over needs the swap to fall back")
 }
 
 func TestAutoUpgradeOnceRollsBackWhenPreflightFails(t *testing.T) {

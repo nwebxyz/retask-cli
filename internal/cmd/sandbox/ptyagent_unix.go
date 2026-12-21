@@ -403,9 +403,13 @@ func (a *ptyAgent) handoffReadiness() (readSeq uint64, ready bool) {
 	}
 }
 
+// ptyFile returns the PTY master, or nil once it is closed.
 func (a *ptyAgent) ptyFile() *os.File {
 	a.mu.Lock()
 	defer a.mu.Unlock()
+	if a.closed {
+		return nil
+	}
 	return a.ptmx
 }
 
