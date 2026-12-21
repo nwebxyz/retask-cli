@@ -229,7 +229,11 @@ func (sm *SessionManager) Start(ctx context.Context, sessionID, token, name stri
 		go func() {
 			select {
 			case <-held:
-				sm.Start(ctx, sessionID, token, name, configJSON, systemPrompt, seedPrompt, cols, rows)
+				// select picks at random when both are ready: never start in
+				// a connect that is already winding down.
+				if ctx.Err() == nil {
+					sm.Start(ctx, sessionID, token, name, configJSON, systemPrompt, seedPrompt, cols, rows)
+				}
 			case <-ctx.Done():
 				// Restarting: the relay re-sends it to the new process.
 			}
