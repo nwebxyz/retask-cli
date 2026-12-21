@@ -59,6 +59,11 @@ func leafCommands(root *cobra.Command) []*cobra.Command {
 	var leaves []*cobra.Command
 	var walk func(c *cobra.Command)
 	walk = func(c *cobra.Command) {
+		if c.Hidden {
+			// Internal plumbing (e.g. "sandbox handoff-check"), deliberately
+			// kept out of --help and the help-llm manifest.
+			return
+		}
 		subs := c.Commands()
 		if len(subs) == 0 {
 			if c.Runnable() {

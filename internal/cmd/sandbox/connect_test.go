@@ -149,3 +149,9 @@ func TestSessionFleetConfigAppliesMaxSessions(t *testing.T) {
 func TestSessionFleetConfigKeepsSessionPTYSize(t *testing.T) {
 	assert.Equal(t, sessionAgentConfig(), sessionFleetConfig(1).Agent)
 }
+
+func TestConnectHelpDescribesHotSwap(t *testing.T) {
+	long := newConnectCommand(&flags.Global{}).Long
+	assert.Contains(t, long, "without stopping them", "help must say running sessions are handed over, not stopped")
+	assert.NotContains(t, long, "if a session is active, it waits", "the old wait-for-idle behavior is gone")
+}
