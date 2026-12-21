@@ -4,6 +4,7 @@ package sandbox
 
 import (
 	"bytes"
+	"os"
 	"os/exec"
 	"strings"
 	"sync/atomic"
@@ -118,38 +119,67 @@ func TestPtyAgentPauseParksReader(t *testing.T) {
 	assert.Equal(t, seqBefore, seq, "nothing may be read from the PTY once paused")
 }
 
-func TestPtyAgentInFlightReadDeliversThenParks(t *testing.T) {
+// A reader waiting for output when the pause comes parks without consuming
+// anything: what the agent prints afterwards stays in the PTY, for the next
+// process image to read. Consuming it here would lose it, since the snapshot
+// of the session's buffered output may already be taken.
+func TestPtyAgentWaitingReaderParksWithoutConsuming(t *testing.T) {
 	a := startTestPtyAgent(t, testAgentConfig(), "cat")
 
-	got := make(chan string, 1)
-	go func() {
-		buf := make([]byte, 64)
-		n, _ := a.Read(buf)
-		got <- string(buf[:n])
-	}()
-	time.Sleep(100 * time.Millisecond) // let the Read block in the kernel
-
-	a.pauseReads()
-	_, err := a.Write([]byte("c\n"))
-	require.NoError(t, err)
-
-	select {
-	case s := <-got:
-		assert.Contains(t, s, "c", "a read already in the kernel delivers what it got")
-	case <-time.After(3 * time.Second):
-		t.Fatal("the in-flight read never returned")
-	}
-	_, ready := a.handoffReadiness()
-	assert.False(t, ready, "bytes handed to the caller are not delivered until it reads again")
-
+	returned := make(chan struct{})
 	go func() {
 		buf := make([]byte, 64)
 		_, _ = a.Read(buf)
+		close(returned)
 	}()
+	time.Sleep(100 * time.Millisecond) // let the Read wait for output
+
+	a.pauseReads()
 	require.Eventually(t, func() bool {
 		_, ready := a.handoffReadiness()
 		return ready
-	}, time.Second, 10*time.Millisecond, "the next Read must park and report ready")
+	}, time.Second, 5*time.Millisecond, "a reader waiting for output must park at once")
+	seq, _ := a.handoffReadiness()
+
+	_, err := a.Write([]byte("c\n"))
+	require.NoError(t, err)
+	time.Sleep(200 * time.Millisecond)
+
+	select {
+	case <-returned:
+		t.Fatal("a read must not return output that arrived after the pause")
+	default:
+	}
+	seqAfter, _ := a.handoffReadiness()
+	assert.Equal(t, seq, seqAfter, "no read may happen after the pause settled")
+	assert.Contains(t, readFileUntil(t, a.ptyFile(), "c", 2*time.Second), "c",
+		"the output must still be in the PTY for the next process")
+}
+
+// readFileUntil reads f directly (as the next process image would) until the
+// output contains want or the timeout passes.
+func readFileUntil(t *testing.T, f *os.File, want string, timeout time.Duration) (got string) {
+	t.Helper()
+	out := make(chan string, 1)
+	go func() {
+		var acc strings.Builder
+		buf := make([]byte, 256)
+		for !strings.Contains(acc.String(), want) {
+			n, err := f.Read(buf)
+			acc.Write(buf[:n])
+			if err != nil {
+				break
+			}
+		}
+		out <- acc.String()
+	}()
+	select {
+	case got = <-out:
+		return got
+	case <-time.After(timeout):
+		t.Fatalf("timed out reading %q from the PTY", want)
+		return ""
+	}
 }
 
 func TestPtyAgentPausedExitKeepsPTYOpen(t *testing.T) {

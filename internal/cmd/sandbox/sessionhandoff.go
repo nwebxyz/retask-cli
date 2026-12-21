@@ -12,9 +12,10 @@ import (
 
 const (
 	// handoffPauseTimeout bounds the wait for every session to stop consuming
-	// PTY output. An idle agent's reader stays blocked in the kernel and never
-	// reports parked; that is safe (it has consumed nothing), so the wait just
-	// runs out for it.
+	// PTY output. A reader waiting for output parks as soon as it is woken; a
+	// read already under way returns at once, since it only starts once
+	// output is there. So the wait normally ends within milliseconds, even for
+	// an agent flooding output.
 	handoffPauseTimeout = 500 * time.Millisecond
 	// handoffSnapshotAttempts bounds the retries for a snapshot that no read
 	// landed after.
@@ -217,8 +218,9 @@ func (sm *SessionManager) awaitFinalLane(ctx context.Context, entry *sessionEntr
 //
 // After the pause, a snapshot is taken only when no output is in transit, and
 // kept only if no read landed while the state file was written; otherwise it
-// is retaken. What remains is the instant between that check and the exec
-// itself, in which a reader blocked on an idle agent could still return.
+// is retaken. Once every terminal reports ready no read can start any more,
+// so output the agents print from then on stays in their PTYs for the next
+// process image.
 func handOver(sm *SessionManager, base handoffState, log *slog.Logger) (err error) {
 	logHandoff(log, slog.LevelInfo, "auto_upgrade_handoff_started", "sessions", len(sm.liveEntries()), "from", base.FromVersion)
 	sm.pauseForHandoff(handoffPauseTimeout)

@@ -3,6 +3,7 @@
 package sandbox
 
 import (
+	"errors"
 	"os"
 	"os/exec"
 	"sync"
@@ -11,6 +12,7 @@ import (
 
 	"github.com/creack/pty"
 	agentfleet "github.com/hoaitan/agentfleet"
+	"golang.org/x/sys/unix"
 	"golang.org/x/term"
 )
 
@@ -25,7 +27,8 @@ type ptyReadState int
 
 const (
 	readIdle       ptyReadState = iota
-	readInSyscall               // blocked in read(2): has consumed nothing yet
+	readWaiting                 // in poll(2), waiting for output: consumes nothing, wakes on a pause
+	readInSyscall               // in read(2), entered only once output was there: about to consume it
 	readDelivering              // returned output the caller has not yet passed on
 	readParked                  // paused: will never read again
 )
@@ -54,6 +57,17 @@ type ptyAgent struct {
 	exited  bool
 	code    int
 	closed  bool
+	// readDone: Read returned a final error; the reader will not be back.
+	readDone bool
+
+	// The wake pipe interrupts a reader waiting in poll(2) when the session
+	// is paused or its PTY closed. read(2) itself is only entered once poll
+	// reports output, so it never blocks: that is what lets a pause stop all
+	// reading at a known point. (Read deadlines cannot: pty.Setsize puts the
+	// master in blocking mode, which disables them.) nil if the pipe could
+	// not be created; reads then block in read(2) as agentfleet's do.
+	wakeR, wakeW *os.File
+	wakeFD       int
 
 	park chan struct{} // never closed: paused readers block on it for good
 	done chan struct{}
@@ -95,6 +109,7 @@ func adoptPtyAgent(ptmx *os.File, pid int, exited bool) *ptyAgent {
 // Start launches the agent, or, for an adopted agent, only starts watching
 // for its exit: an adopted PTY is never resized or otherwise touched.
 func (a *ptyAgent) Start(rows, cols int) error {
+	a.openWakePipe()
 	if a.adopted {
 		if a.alreadyExited {
 			a.markExited(-1)
@@ -156,6 +171,29 @@ func (a *ptyAgent) Start(rows, cols int) error {
 	return nil
 }
 
+// openWakePipe creates the pipe that interrupts a waiting reader. On
+// failure (out of fds) reads fall back to blocking in read(2).
+func (a *ptyAgent) openWakePipe() {
+	r, w, err := os.Pipe() // close-on-exec, like every fd Go opens
+	if err != nil {
+		return
+	}
+	a.mu.Lock()
+	a.wakeR, a.wakeW, a.wakeFD = r, w, int(r.Fd())
+	a.mu.Unlock()
+}
+
+// wake interrupts a reader waiting in poll(2). Writing to a pipe the reader
+// already closed fails harmlessly.
+func (a *ptyAgent) wake() {
+	a.mu.Lock()
+	w := a.wakeW
+	a.mu.Unlock()
+	if w != nil {
+		_, _ = w.Write([]byte{0})
+	}
+}
+
 // watch waits for the agent to exit and records it.
 func (a *ptyAgent) watch(wait func() int) {
 	a.markExited(wait())
@@ -181,12 +219,16 @@ func (a *ptyAgent) markExited(code int) {
 // the meantime: then the fd is about to be passed on and must stay open.
 func (a *ptyAgent) closePTY() {
 	a.mu.Lock()
-	defer a.mu.Unlock()
 	if a.paused || a.closed || a.ptmx == nil {
+		a.mu.Unlock()
 		return
 	}
 	a.closed = true
+	// A reader waiting in poll holds the fd (see waitReadable), so it is
+	// really closed only once that reader has been woken and let go.
 	_ = a.ptmx.Close()
+	a.mu.Unlock()
+	a.wake()
 }
 
 func (a *ptyAgent) file() (f *os.File, ok bool) {
@@ -206,17 +248,38 @@ func (a *ptyAgent) Write(p []byte) (int, error) {
 // Read reads agent output. Once paused it parks forever instead of reading,
 // and an error that arrives while paused (the agent exited) also parks rather
 // than ending the session: the next process reads the rest and reports it.
+//
+// It waits for output in poll(2) and enters read(2) only once output is
+// there, re-checking for a pause in between; so after pauseReads no read can
+// start, and one already started returns at once with output that was already
+// there. Output the agent prints after the pause stays in the PTY.
 func (a *ptyAgent) Read(p []byte) (int, error) {
 	a.mu.Lock()
 	if a.paused {
 		a.parkLocked()
 	}
-	if a.ptmx == nil || a.closed {
+	if a.ptmx == nil || a.closed || a.readDone {
 		a.state = readIdle
 		a.mu.Unlock()
 		return 0, os.ErrClosed
 	}
 	f := a.ptmx
+	if a.wakeR != nil {
+		a.state = readWaiting
+		a.mu.Unlock()
+		if err := a.waitReadable(f); err != nil {
+			return a.finishRead(0, err)
+		}
+		a.mu.Lock()
+		if a.paused {
+			a.parkLocked() // woken by the pause, or output came with it: leave it in the PTY
+		}
+		if a.closed {
+			a.state = readIdle
+			a.mu.Unlock()
+			return a.finishRead(0, os.ErrClosed)
+		}
+	}
 	a.state = readInSyscall
 	a.mu.Unlock()
 
@@ -234,7 +297,56 @@ func (a *ptyAgent) Read(p []byte) (int, error) {
 	}
 	a.state = readIdle
 	a.mu.Unlock()
+	return a.finishRead(n, err)
+}
+
+// finishRead passes a read's result on; after a final error it releases the
+// wake pipe, since the reader will not be back.
+func (a *ptyAgent) finishRead(n int, err error) (int, error) {
+	if err == nil {
+		return n, nil
+	}
+	a.mu.Lock()
+	a.readDone = true
+	r, w := a.wakeR, a.wakeW
+	a.wakeR, a.wakeW = nil, nil
+	a.mu.Unlock()
+	if r != nil {
+		_ = r.Close()
+		_ = w.Close()
+	}
 	return n, err
+}
+
+// waitReadable waits in poll(2) until the PTY has output (or hung up) or the
+// wake pipe is written. It polls through SyscallConn, which holds the PTY fd
+// for the duration, so a concurrent Close cannot free the fd number for reuse
+// while poll still watches it.
+func (a *ptyAgent) waitReadable(f *os.File) (err error) {
+	rc, err := f.SyscallConn()
+	if err != nil {
+		return err
+	}
+	a.mu.Lock()
+	wfd := int32(a.wakeFD) //nolint:gosec
+	a.mu.Unlock()
+	var perr error
+	err = rc.Read(func(fd uintptr) bool {
+		fds := []unix.PollFd{
+			{Fd: int32(fd), Events: unix.POLLIN}, //nolint:gosec
+			{Fd: wfd, Events: unix.POLLIN},
+		}
+		for {
+			_, perr = unix.Poll(fds, -1)
+			if !errors.Is(perr, unix.EINTR) {
+				return true
+			}
+		}
+	})
+	if err != nil {
+		return err
+	}
+	return perr
 }
 
 // parkLocked marks the reader parked, releases a.mu and blocks forever.
@@ -273,12 +385,22 @@ func (a *ptyAgent) pauseReads() {
 	a.mu.Lock()
 	a.paused = true
 	a.mu.Unlock()
+	a.wake()
 }
 
+// handoffReadiness: ready once no read can consume output any more, i.e. the
+// session is paused and its reader is parked, waiting in poll (it parks as it
+// wakes), or not reading at all. A read already in read(2), or output not yet
+// passed on, means not yet.
 func (a *ptyAgent) handoffReadiness() (readSeq uint64, ready bool) {
 	a.mu.Lock()
 	defer a.mu.Unlock()
-	return a.readSeq, a.state != readDelivering
+	switch a.state {
+	case readParked, readWaiting, readIdle:
+		return a.readSeq, a.paused
+	default:
+		return a.readSeq, false
+	}
 }
 
 func (a *ptyAgent) ptyFile() *os.File {
