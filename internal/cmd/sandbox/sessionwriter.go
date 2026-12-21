@@ -101,6 +101,22 @@ func (w *sessionWriter) detach() {
 	w.conn = nil
 }
 
+// snapshot returns a copy of the buffered output without draining it, so a
+// hand-over can retry its snapshot without losing the backlog.
+func (w *sessionWriter) snapshot() (data []byte) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	return w.buf.peek()
+}
+
+// seed appends output carried over from the previous process image, to be
+// flushed ahead of any new output on the next attach.
+func (w *sessionWriter) seed(p []byte) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	w.buf.append(p)
+}
+
 // buffered reports the number of bytes currently held (for tests/metrics).
 func (w *sessionWriter) buffered() int {
 	w.mu.Lock()

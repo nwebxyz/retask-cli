@@ -52,5 +52,15 @@ func (r *ringBuffer) drain() []byte {
 	return out
 }
 
+// peek returns a copy of all buffered bytes, leaving the buffer as is.
+func (r *ringBuffer) peek() []byte {
+	if len(r.buf) == 0 {
+		return nil
+	}
+	out := make([]byte, len(r.buf))
+	copy(out, r.buf)
+	return out
+}
+
 // len reports the number of bytes currently buffered.
 func (r *ringBuffer) len() int { return len(r.buf) }

@@ -2,6 +2,7 @@ package sandbox
 
 import (
 	"sync"
+	"time"
 
 	"github.com/coder/websocket"
 	agentfleet "github.com/hoaitan/agentfleet"
@@ -23,6 +24,19 @@ import (
 type sessionEntry struct {
 	runner *agentfleet.Runner
 	writer *sessionWriter
+
+	// pty is the session's terminal as a hot-swap hand-over sees it; nil where
+	// a hand-over is not possible (Windows, tests). name, command and
+	// startedAt are carried across a hand-over so the next process can show
+	// the session as it was.
+	pty       handoffPTY
+	name      string
+	command   string
+	startedAt time.Time
+	// adopted marks a session taken over from the previous process image. If
+	// its agent exits before its lane re-binds, the exit waits (up to
+	// finalLaneTimeout) for a lane so its last output still reaches the relay.
+	adopted bool
 
 	mu           sync.Mutex
 	conn         *websocket.Conn // current session-lane conn; nil when detached

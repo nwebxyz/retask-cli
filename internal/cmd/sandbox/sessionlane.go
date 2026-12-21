@@ -82,10 +82,16 @@ type SessionManager struct {
 	// Reconnect backoff bounds (fields, not consts, so tests can shrink them).
 	reconnectInitial time.Duration
 	reconnectMax     time.Duration
+	// finalLaneWait bounds how long an adopted session whose agent has exited
+	// waits for a lane to flush its last output to (a field for tests).
+	finalLaneWait time.Duration
 
 	mu       sync.Mutex
 	sessions map[string]*sessionEntry // keyed by session_id
 	creating map[string]struct{}      // session ids with a create() in flight
+	// startsHeld, while non-nil, holds back new sessions during an upgrade
+	// (see freezeStarts); thawStarts closes it.
+	startsHeld chan struct{}
 }
 
 func newSessionManager(
@@ -116,6 +122,7 @@ func newSessionManager(
 		dial:             defaultWSDial,
 		reconnectInitial: reconnectInitialBackoff,
 		reconnectMax:     reconnectMaxBackoff,
+		finalLaneWait:    finalLaneTimeout,
 		sessions:         make(map[string]*sessionEntry),
 		creating:         make(map[string]struct{}),
 	}
@@ -158,6 +165,45 @@ func (sm *SessionManager) HasActiveSessions() bool {
 	return len(sm.sessions) > 0
 }
 
+// sessionsStarting reports whether any session is still being created
+// (bootstrapping, or started and waiting for a --max-sessions slot). Such a
+// session cannot be handed over halfway, so auto-upgrade waits for it.
+func (sm *SessionManager) sessionsStarting() (starting bool) {
+	sm.mu.Lock()
+	defer sm.mu.Unlock()
+	return len(sm.creating) > 0
+}
+
+// freezeStarts holds back new sessions, so the set of sessions an upgrade
+// hands over (or stops) cannot change under it. It fails while a session is
+// mid-creation: that one could be neither handed over nor stopped cleanly.
+//
+// A new_session that arrives while frozen waits. thawStarts (the upgrade was
+// called off) lets it proceed here; if connect restarts instead, it is
+// dropped, and the relay re-sends it to the new process, since the session
+// never established.
+func (sm *SessionManager) freezeStarts() (ok bool) {
+	sm.mu.Lock()
+	defer sm.mu.Unlock()
+	if len(sm.creating) > 0 {
+		return false
+	}
+	if sm.startsHeld == nil {
+		sm.startsHeld = make(chan struct{})
+	}
+	return true
+}
+
+// thawStarts lets held-back sessions start.
+func (sm *SessionManager) thawStarts() {
+	sm.mu.Lock()
+	defer sm.mu.Unlock()
+	if sm.startsHeld != nil {
+		close(sm.startsHeld)
+		sm.startsHeld = nil
+	}
+}
+
 // Start handles a new_session event. It is IDEMPOTENT: if session_id already
 // has a live runner (the relay lost its state, or the VM data-lane reconnected
 // and the relay re-sent new_session), re-bind a fresh session-lane to the
@@ -175,6 +221,23 @@ func (sm *SessionManager) Start(ctx context.Context, sessionID, token, name stri
 		// new_session must not spawn a second PTY — drop it.
 		sm.mu.Unlock()
 		sm.logInfo("new_session_ignored_creating", "session_id", sessionID)
+		return
+	}
+	if held := sm.startsHeld; held != nil {
+		sm.mu.Unlock()
+		sm.logInfo("new_session_deferred", "session_id", sessionID, "reason", "upgrade in progress")
+		go func() {
+			select {
+			case <-held:
+				// select picks at random when both are ready: never start in
+				// a connect that is already winding down.
+				if ctx.Err() == nil {
+					sm.Start(ctx, sessionID, token, name, configJSON, systemPrompt, seedPrompt, cols, rows)
+				}
+			case <-ctx.Done():
+				// Restarting: the relay re-sends it to the new process.
+			}
+		}()
 		return
 	}
 	sm.creating[sessionID] = struct{}{}
@@ -332,7 +395,7 @@ func (sm *SessionManager) create(ctx context.Context, sessionID, token, name str
 	agCfg := sessionPtyConfig(sm.agentCfg, env, cols, rows)
 
 	sm.logInfo("session_starting", "session_id", sessionID, "name", name, "init_command", initCommand)
-	ag := agentfleet.NewPtyAgent([]string{"sh", "-c", shellCmd}, agCfg)
+	ag, hp := newSessionAgent([]string{"sh", "-c", shellCmd}, agCfg)
 	task := &agentfleet.BasicTask{TaskID: sessionID, TaskName: name, Cmd: initCommand}
 	r := agentfleet.NewRunner(task, ag, sm.fleetCfg, agCfg)
 	r.Start()
@@ -351,6 +414,10 @@ func (sm *SessionManager) create(ctx context.Context, sessionID, token, name str
 	// its output exists.
 	writer := newSessionWriter(ctx, wsConn, sm.sessionBufBytes)
 	entry := newSessionEntry(r, writer, wsConn, token, cols, rows)
+	entry.pty = hp
+	entry.name = name
+	entry.command = initCommand
+	entry.startedAt = time.Now()
 	r.SetOutput(writer)
 	sm.mu.Lock()
 	sm.sessions[sessionID] = entry
@@ -381,21 +448,36 @@ func (sm *SessionManager) create(ctx context.Context, sessionID, token, name str
 	// error detaches (see readPump) rather than stopping the agent.
 	go sm.readPump(ctx, entry, sessionID, wsConn)
 
-	// PTY-exit watcher: reaps the entry (so a racing re-attach is refused),
-	// closes whichever socket is currently attached, and removes the session.
-	go func() {
-		<-r.Done()
-		// Mark reaped + take the current conn atomically, so a re-attach racing
-		// this delete gets ok=false from reattach instead of binding a dead runner.
-		if c := entry.reap(); c != nil {
-			c.Close(websocket.StatusNormalClosure, "session ended") //nolint:errcheck
-		}
-		sm.mu.Lock()
-		delete(sm.sessions, sessionID)
-		sm.mu.Unlock()
-		sm.fleet.Remove(sessionID)
-		sm.logInfo("session_stopped", "session_id", sessionID)
-	}()
+	go sm.watchExit(ctx, entry, sessionID)
+}
+
+// watchExit is the PTY-exit watcher: it reaps the entry (so a racing re-attach
+// is refused), closes whichever socket is currently attached, and removes the
+// session.
+//
+// An adopted session first waits, bounded by finalLaneWait, for a lane: its
+// agent may have exited during the hand-over gap, and its last output (carried
+// over, or still in the PTY) must reach the relay before the normal-closure
+// close that tells the relay the session ended.
+func (sm *SessionManager) watchExit(ctx context.Context, entry *sessionEntry, sessionID string) {
+	<-entry.runner.Done()
+	if entry.adopted {
+		sm.awaitFinalLane(ctx, entry, sessionID)
+	}
+	// Mark reaped + take the current conn atomically, so a re-attach racing
+	// this delete gets ok=false from reattach instead of binding a dead runner.
+	if c := entry.reap(); c != nil {
+		c.Close(websocket.StatusNormalClosure, "session ended") //nolint:errcheck
+	}
+	sm.mu.Lock()
+	delete(sm.sessions, sessionID)
+	sm.mu.Unlock()
+	sm.fleet.Remove(sessionID)
+	exitCode := -1
+	if entry.pty != nil {
+		exitCode = entry.pty.exitCode()
+	}
+	sm.logInfo("session_stopped", "session_id", sessionID, "exit_code", exitCode)
 }
 
 // sessionPtyConfig derives a session's PTY config from the manager's base
