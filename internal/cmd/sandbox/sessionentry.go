@@ -33,6 +33,10 @@ type sessionEntry struct {
 	name      string
 	command   string
 	startedAt time.Time
+	// adopted marks a session taken over from the previous process image. If
+	// its agent exits before its lane re-binds, the exit waits (up to
+	// finalLaneTimeout) for a lane so its last output still reaches the relay.
+	adopted bool
 
 	mu           sync.Mutex
 	conn         *websocket.Conn // current session-lane conn; nil when detached

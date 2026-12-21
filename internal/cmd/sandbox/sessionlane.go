@@ -82,6 +82,9 @@ type SessionManager struct {
 	// Reconnect backoff bounds (fields, not consts, so tests can shrink them).
 	reconnectInitial time.Duration
 	reconnectMax     time.Duration
+	// finalLaneWait bounds how long an adopted session whose agent has exited
+	// waits for a lane to flush its last output to (a field for tests).
+	finalLaneWait time.Duration
 
 	mu       sync.Mutex
 	sessions map[string]*sessionEntry // keyed by session_id
@@ -116,6 +119,7 @@ func newSessionManager(
 		dial:             defaultWSDial,
 		reconnectInitial: reconnectInitialBackoff,
 		reconnectMax:     reconnectMaxBackoff,
+		finalLaneWait:    finalLaneTimeout,
 		sessions:         make(map[string]*sessionEntry),
 		creating:         make(map[string]struct{}),
 	}
@@ -156,6 +160,15 @@ func (sm *SessionManager) HasActiveSessions() bool {
 	sm.mu.Lock()
 	defer sm.mu.Unlock()
 	return len(sm.sessions) > 0
+}
+
+// sessionsStarting reports whether any session is still being created
+// (bootstrapping, or started and waiting for a --max-sessions slot). Such a
+// session cannot be handed over halfway, so auto-upgrade waits for it.
+func (sm *SessionManager) sessionsStarting() (starting bool) {
+	sm.mu.Lock()
+	defer sm.mu.Unlock()
+	return len(sm.creating) > 0
 }
 
 // Start handles a new_session event. It is IDEMPOTENT: if session_id already
@@ -385,21 +398,36 @@ func (sm *SessionManager) create(ctx context.Context, sessionID, token, name str
 	// error detaches (see readPump) rather than stopping the agent.
 	go sm.readPump(ctx, entry, sessionID, wsConn)
 
-	// PTY-exit watcher: reaps the entry (so a racing re-attach is refused),
-	// closes whichever socket is currently attached, and removes the session.
-	go func() {
-		<-r.Done()
-		// Mark reaped + take the current conn atomically, so a re-attach racing
-		// this delete gets ok=false from reattach instead of binding a dead runner.
-		if c := entry.reap(); c != nil {
-			c.Close(websocket.StatusNormalClosure, "session ended") //nolint:errcheck
-		}
-		sm.mu.Lock()
-		delete(sm.sessions, sessionID)
-		sm.mu.Unlock()
-		sm.fleet.Remove(sessionID)
-		sm.logInfo("session_stopped", "session_id", sessionID)
-	}()
+	go sm.watchExit(ctx, entry, sessionID)
+}
+
+// watchExit is the PTY-exit watcher: it reaps the entry (so a racing re-attach
+// is refused), closes whichever socket is currently attached, and removes the
+// session.
+//
+// An adopted session first waits, bounded by finalLaneWait, for a lane: its
+// agent may have exited during the hand-over gap, and its last output (carried
+// over, or still in the PTY) must reach the relay before the normal-closure
+// close that tells the relay the session ended.
+func (sm *SessionManager) watchExit(ctx context.Context, entry *sessionEntry, sessionID string) {
+	<-entry.runner.Done()
+	if entry.adopted {
+		sm.awaitFinalLane(ctx, entry, sessionID)
+	}
+	// Mark reaped + take the current conn atomically, so a re-attach racing
+	// this delete gets ok=false from reattach instead of binding a dead runner.
+	if c := entry.reap(); c != nil {
+		c.Close(websocket.StatusNormalClosure, "session ended") //nolint:errcheck
+	}
+	sm.mu.Lock()
+	delete(sm.sessions, sessionID)
+	sm.mu.Unlock()
+	sm.fleet.Remove(sessionID)
+	exitCode := -1
+	if entry.pty != nil {
+		exitCode = entry.pty.exitCode()
+	}
+	sm.logInfo("session_stopped", "session_id", sessionID, "exit_code", exitCode)
 }
 
 // sessionPtyConfig derives a session's PTY config from the manager's base
