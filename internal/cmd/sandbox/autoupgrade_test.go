@@ -81,6 +81,8 @@ type checkerProbe struct {
 	staged         *fakeStaged
 	stageCalls     int
 	preflightCalls int
+	frozen         bool
+	thawed         bool
 	upgraded       []bool // handoff flag of each onUpgraded call
 	swaps          []stagedUpgrade
 }
@@ -93,6 +95,8 @@ func newCheckerProbe(t *testing.T) *checkerProbe {
 		retryInterval:     autoUpgradeRetryInterval,
 		hasActiveSessions: func() bool { return false },
 		sessionsStarting:  func() bool { return false },
+		freeze:            func() bool { p.frozen = true; return true },
+		thaw:              func() { p.thawed = true },
 		checkLatest:       func() (string, bool, error) { return "9.9.9", false, nil },
 		stage: func() (stagedUpgrade, error) {
 			p.stageCalls++
@@ -150,17 +154,40 @@ func TestAutoUpgradeOnceDefersWhileSessionStarting(t *testing.T) {
 	assert.Empty(t, p.upgraded)
 }
 
-func TestAutoUpgradeOnceRollsBackWhenSessionStartsDuringDownload(t *testing.T) {
+// A session that began creating during the download (freezing fails) defers
+// the upgrade; the binary on disk must keep matching the running version.
+func TestAutoUpgradeOnceRollsBackWhenFreezeFails(t *testing.T) {
 	p := newCheckerProbe(t)
-	calls := 0
-	p.c.sessionsStarting = func() bool {
-		calls++
-		return calls > 1 // idle before the download, a session arrived during it
+	p.c.freeze = func() bool { return false }
+
+	assert.True(t, p.c.once(), "retry soon")
+	assert.True(t, p.staged.rolledBack)
+	assert.Empty(t, p.upgraded)
+}
+
+// New sessions are held back from before the pre-flight to the restart, so a
+// session cannot start (and then be aborted) while the upgrade is under way.
+func TestAutoUpgradeOnceFreezesStartsBeforeHandingOff(t *testing.T) {
+	p := newCheckerProbe(t)
+	p.c.hasActiveSessions = func() bool { return true }
+	p.c.preflight = func() error {
+		assert.True(t, p.frozen, "starts must already be held back while the pre-flight runs")
+		return nil
 	}
 
-	assert.True(t, p.c.once())
-	assert.True(t, p.staged.rolledBack, "the binary on disk must keep matching the running version")
-	assert.Empty(t, p.upgraded)
+	assert.False(t, p.c.once())
+	assert.Equal(t, []bool{true}, p.upgraded)
+	assert.False(t, p.thawed, "connect restarts: held-back sessions go to the new process")
+}
+
+func TestAutoUpgradeOnceThawsWhenPreflightFails(t *testing.T) {
+	p := newCheckerProbe(t)
+	p.c.hasActiveSessions = func() bool { return true }
+	p.c.preflight = func() error { return errors.New("exit status 1") }
+
+	assert.False(t, p.c.once())
+	assert.True(t, p.staged.rolledBack)
+	assert.True(t, p.thawed, "no upgrade after all: held-back sessions must start here")
 }
 
 func TestAutoUpgradeOnceNoopsWhenStageFindsNothing(t *testing.T) {

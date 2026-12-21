@@ -396,3 +396,54 @@ func TestHandOverGivesUpWhenRollbackFails(t *testing.T) {
 	assert.ErrorIs(t, err, execErr)
 	assert.Len(t, p.execs, 1, "never exec a binary that may be half rolled back")
 }
+
+func TestFreezeStartsFailsWhileSessionCreating(t *testing.T) {
+	sm := newReconnectTestManager(nil)
+	sm.creating["s"] = struct{}{}
+	assert.False(t, sm.freezeStarts(), "a half-created session can be neither handed over nor stopped cleanly")
+	delete(sm.creating, "s")
+	assert.True(t, sm.freezeStarts())
+}
+
+// countingDial counts session-lane dials and fails them, ending any create().
+func countingDial() (dial wsDialer, count func() int) {
+	var mu sync.Mutex
+	n := 0
+	dial = func(context.Context, string) (*websocket.Conn, error) {
+		mu.Lock()
+		n++
+		mu.Unlock()
+		return nil, errors.New("no relay in this test")
+	}
+	return dial, func() int { mu.Lock(); defer mu.Unlock(); return n }
+}
+
+func TestStartWhileFrozenWaitsForThaw(t *testing.T) {
+	dial, dials := countingDial()
+	sm := newReconnectTestManager(dial)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	require.True(t, sm.freezeStarts())
+
+	sm.Start(ctx, "s-new", "tok", "n", nil, "", "", 80, 24)
+	time.Sleep(50 * time.Millisecond)
+	assert.Equal(t, 0, dials(), "no session may start while an upgrade is under way")
+	assert.False(t, sm.sessionsStarting(), "a held-back session is not mid-creation")
+
+	sm.thawStarts()
+	assert.Eventually(t, func() bool { return dials() > 0 }, 2*time.Second, 5*time.Millisecond,
+		"once the upgrade is called off, the held-back session starts")
+}
+
+func TestStartWhileFrozenIsLeftToTheRelayOnRestart(t *testing.T) {
+	dial, dials := countingDial()
+	sm := newReconnectTestManager(dial)
+	ctx, cancel := context.WithCancel(context.Background())
+	require.True(t, sm.freezeStarts())
+
+	sm.Start(ctx, "s-new", "tok", "n", nil, "", "", 80, 24)
+	cancel() // connect winds down for the restart
+	sm.thawStarts()
+	time.Sleep(50 * time.Millisecond)
+	assert.Equal(t, 0, dials(), "the relay re-sends new_session to the new process (it never established)")
+}

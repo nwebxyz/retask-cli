@@ -78,8 +78,12 @@ type autoUpgradeChecker struct {
 	retryInterval     time.Duration
 	hasActiveSessions func() bool
 	sessionsStarting  func() bool
-	logger            *slog.Logger // may be nil
-	checkLatest       func() (latest string, upToDate bool, err error)
+	// freeze holds back new sessions until the restart (false while one is
+	// mid-creation); thaw releases them if the upgrade is called off.
+	freeze      func() bool
+	thaw        func()
+	logger      *slog.Logger // may be nil
+	checkLatest func() (latest string, upToDate bool, err error)
 	// stage applies the latest release, keeping the old binary for a
 	// rollback; nil when already up to date.
 	stage func() (swap stagedUpgrade, err error)
@@ -92,12 +96,22 @@ type autoUpgradeChecker struct {
 	onUpgraded func(handoff bool, swap stagedUpgrade)
 }
 
-func newAutoUpgradeChecker(interval time.Duration, hasActiveSessions, sessionsStarting func() bool, preflight func() error, logger *slog.Logger, onUpgraded func(handoff bool, swap stagedUpgrade)) *autoUpgradeChecker {
+// upgradeSessions is what the checker needs from the session manager.
+type upgradeSessions interface {
+	HasActiveSessions() bool
+	sessionsStarting() bool
+	freezeStarts() bool
+	thawStarts()
+}
+
+func newAutoUpgradeChecker(interval time.Duration, sessions upgradeSessions, preflight func() error, logger *slog.Logger, onUpgraded func(handoff bool, swap stagedUpgrade)) *autoUpgradeChecker {
 	return &autoUpgradeChecker{
 		interval:          interval,
 		retryInterval:     autoUpgradeRetryInterval,
-		hasActiveSessions: hasActiveSessions,
-		sessionsStarting:  sessionsStarting,
+		hasActiveSessions: sessions.HasActiveSessions,
+		sessionsStarting:  sessions.sessionsStarting,
+		freeze:            sessions.freezeStarts,
+		thaw:              sessions.thawStarts,
 		logger:            logger,
 		checkLatest:       upgrade.CheckLatestVersion,
 		stage:             func() (stagedUpgrade, error) { return stagedFrom(upgrade.Stage()) },
@@ -151,9 +165,10 @@ func (c *autoUpgradeChecker) once() (retrySoon bool) {
 	if swap == nil {
 		return false
 	}
-	// A session may have arrived during the download. Undo, so the binary on
-	// disk keeps matching the running version, and come back soon.
-	if c.sessionsStarting() {
+	// Hold new sessions back from here to the restart. If one began creating
+	// during the download, undo, so the binary on disk keeps matching the
+	// running version, and come back soon.
+	if !c.freeze() {
 		c.rollback(swap, latest)
 		c.logInfo("auto_upgrade_deferred", "latest", latest, "reason", "session starting")
 		return true
@@ -162,6 +177,7 @@ func (c *autoUpgradeChecker) once() (retrySoon bool) {
 	if handoff {
 		if err := c.preflight(); err != nil {
 			rerr := swap.Rollback()
+			c.thaw()
 			c.logWarn("auto_upgrade_handoff_unsupported", "latest", latest, "error", err, "rollback_error", rerr)
 			return false
 		}

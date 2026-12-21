@@ -376,7 +376,7 @@ Environment:
 					defer cancel()
 					return preflightHandoff(pctx, exe)
 				}
-				checker := newAutoUpgradeChecker(autoUpgradeInterval, sm.HasActiveSessions, sm.sessionsStarting, preflight, logger, func(handoff bool, swap stagedUpgrade) {
+				checker := newAutoUpgradeChecker(autoUpgradeInterval, sm, preflight, logger, func(handoff bool, swap stagedUpgrade) {
 					if handoff {
 						upgradeSwap = swap
 						restartMode.Store(restartHandoff)

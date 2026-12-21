@@ -89,6 +89,9 @@ type SessionManager struct {
 	mu       sync.Mutex
 	sessions map[string]*sessionEntry // keyed by session_id
 	creating map[string]struct{}      // session ids with a create() in flight
+	// startsHeld, while non-nil, holds back new sessions during an upgrade
+	// (see freezeStarts); thawStarts closes it.
+	startsHeld chan struct{}
 }
 
 func newSessionManager(
@@ -171,6 +174,36 @@ func (sm *SessionManager) sessionsStarting() (starting bool) {
 	return len(sm.creating) > 0
 }
 
+// freezeStarts holds back new sessions, so the set of sessions an upgrade
+// hands over (or stops) cannot change under it. It fails while a session is
+// mid-creation: that one could be neither handed over nor stopped cleanly.
+//
+// A new_session that arrives while frozen waits. thawStarts (the upgrade was
+// called off) lets it proceed here; if connect restarts instead, it is
+// dropped, and the relay re-sends it to the new process, since the session
+// never established.
+func (sm *SessionManager) freezeStarts() (ok bool) {
+	sm.mu.Lock()
+	defer sm.mu.Unlock()
+	if len(sm.creating) > 0 {
+		return false
+	}
+	if sm.startsHeld == nil {
+		sm.startsHeld = make(chan struct{})
+	}
+	return true
+}
+
+// thawStarts lets held-back sessions start.
+func (sm *SessionManager) thawStarts() {
+	sm.mu.Lock()
+	defer sm.mu.Unlock()
+	if sm.startsHeld != nil {
+		close(sm.startsHeld)
+		sm.startsHeld = nil
+	}
+}
+
 // Start handles a new_session event. It is IDEMPOTENT: if session_id already
 // has a live runner (the relay lost its state, or the VM data-lane reconnected
 // and the relay re-sent new_session), re-bind a fresh session-lane to the
@@ -188,6 +221,19 @@ func (sm *SessionManager) Start(ctx context.Context, sessionID, token, name stri
 		// new_session must not spawn a second PTY — drop it.
 		sm.mu.Unlock()
 		sm.logInfo("new_session_ignored_creating", "session_id", sessionID)
+		return
+	}
+	if held := sm.startsHeld; held != nil {
+		sm.mu.Unlock()
+		sm.logInfo("new_session_deferred", "session_id", sessionID, "reason", "upgrade in progress")
+		go func() {
+			select {
+			case <-held:
+				sm.Start(ctx, sessionID, token, name, configJSON, systemPrompt, seedPrompt, cols, rows)
+			case <-ctx.Done():
+				// Restarting: the relay re-sends it to the new process.
+			}
+		}()
 		return
 	}
 	sm.creating[sessionID] = struct{}{}
