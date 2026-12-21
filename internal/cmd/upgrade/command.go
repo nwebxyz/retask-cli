@@ -135,40 +135,9 @@ func Run() (didUpgrade bool, err error) {
 
 	fmt.Printf("retask v%s → v%s\n", version.Version, latest)
 
-	asset := assetName(latest, runtime.GOOS, runtime.GOARCH)
-	assetURL, checksumURL := findAssetURLs(rel.Assets, asset)
-	if assetURL == "" {
-		return false, fmt.Errorf("upgrade: no release asset found for %s/%s", runtime.GOOS, runtime.GOARCH)
-	}
-
-	checksumData, err := downloadRaw(checksumURL)
+	binary, err := fetchVerifiedBinary(rel, latest, stderrIsTTY())
 	if err != nil {
-		return false, fmt.Errorf("upgrade: failed to download checksums: %w", err)
-	}
-
-	expectedChecksum, err := parseChecksum(checksumData, asset)
-	if err != nil {
-		return false, fmt.Errorf("upgrade: %w", err)
-	}
-
-	data, err := downloadWithProgress(assetURL, asset)
-	if err != nil {
-		return false, fmt.Errorf("upgrade: failed to download: %w", err)
-	}
-
-	sum := sha256.Sum256(data)
-	if !bytes.Equal(sum[:], expectedChecksum) {
-		return false, fmt.Errorf("upgrade: checksum verification failed")
-	}
-
-	var binary []byte
-	if strings.HasSuffix(asset, ".zip") {
-		binary, err = extractFromZip(data)
-	} else {
-		binary, err = extractFromTarGz(data)
-	}
-	if err != nil {
-		return false, fmt.Errorf("upgrade: failed to extract binary: %w", err)
+		return false, err
 	}
 
 	if err := update.Apply(bytes.NewReader(binary), update.Options{}); err != nil {
@@ -180,6 +149,47 @@ func Run() (didUpgrade bool, err error) {
 
 	fmt.Printf("Upgraded to v%s\n", latest)
 	return true, nil
+}
+
+// fetchVerifiedBinary downloads this platform's asset of rel, checks it
+// against the release's sha256sums.txt and returns the extracted retask
+// binary. progress shows a download meter on stderr.
+func fetchVerifiedBinary(rel *githubRelease, latest string, progress bool) (binary []byte, err error) {
+	asset := assetName(latest, runtime.GOOS, runtime.GOARCH)
+	assetURL, checksumURL := findAssetURLs(rel.Assets, asset)
+	if assetURL == "" {
+		return nil, fmt.Errorf("upgrade: no release asset found for %s/%s", runtime.GOOS, runtime.GOARCH)
+	}
+
+	checksumData, err := downloadRaw(checksumURL)
+	if err != nil {
+		return nil, fmt.Errorf("upgrade: failed to download checksums: %w", err)
+	}
+
+	expectedChecksum, err := parseChecksum(checksumData, asset)
+	if err != nil {
+		return nil, fmt.Errorf("upgrade: %w", err)
+	}
+
+	data, err := downloadWithProgress(assetURL, asset, progress)
+	if err != nil {
+		return nil, fmt.Errorf("upgrade: failed to download: %w", err)
+	}
+
+	sum := sha256.Sum256(data)
+	if !bytes.Equal(sum[:], expectedChecksum) {
+		return nil, fmt.Errorf("upgrade: checksum verification failed")
+	}
+
+	if strings.HasSuffix(asset, ".zip") {
+		binary, err = extractFromZip(data)
+	} else {
+		binary, err = extractFromTarGz(data)
+	}
+	if err != nil {
+		return nil, fmt.Errorf("upgrade: failed to extract binary: %w", err)
+	}
+	return binary, nil
 }
 
 func fetchLatestRelease() (*githubRelease, error) {
@@ -228,14 +238,13 @@ func downloadRaw(url string) ([]byte, error) {
 	return io.ReadAll(resp.Body)
 }
 
-func downloadWithProgress(url, name string) ([]byte, error) {
+func downloadWithProgress(url, name string, tty bool) ([]byte, error) {
 	resp, err := http.Get(url) //nolint:noctx
 	if err != nil {
 		return nil, err
 	}
 	defer resp.Body.Close()
 
-	tty := stderrIsTTY()
 	pr := &progressReader{
 		r:     resp.Body,
 		total: resp.ContentLength,
