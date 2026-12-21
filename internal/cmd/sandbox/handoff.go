@@ -110,38 +110,89 @@ func newHandoffCheckCommand() *cobra.Command {
 		Long: `Report whether this binary can take over running sessions handed over in the given format.
 
 Internal: "retask sandbox connect" runs it on a newly downloaded release before
-handing its running sessions over to it. Exit status 0 means it can.
+handing its running sessions over to it. Exit status 0 means it can. After "--"
+comes the running connect's command line (its arguments without the program
+name), which the hand-over restarts this binary with: it must parse and pass
+connect's validation here.
 
 Usage example:
-  retask sandbox handoff-check --format 1
+  retask sandbox handoff-check --format 1 -- sandbox connect sandbox_abc123 --mode headless
 
 Flags:
   --format int  Hand-over format the running connect writes`,
-		Args:          cobra.NoArgs,
+		Args:          cobra.ArbitraryArgs,
 		SilenceUsage:  true,
 		SilenceErrors: true,
 		RunE: func(cmd *cobra.Command, args []string) error {
-			if !handoffSupported {
-				return errHandoffUnsupported
+			err := checkHandoff(cmd.Root(), format, args)
+			if err != nil {
+				// Errors are silenced; the pre-flight logs this output.
+				fmt.Fprintln(cmd.ErrOrStderr(), err)
 			}
-			if !handoffFormatSupported(format) {
-				return fmt.Errorf("hand-over format %d is not supported (this binary reads format %d)", format, handoffFormat)
-			}
-			return nil
+			return err
 		},
 	}
 	cmd.Flags().IntVar(&format, "format", 0, "Hand-over format the running connect writes")
 	return cmd
 }
 
-// preflightHandoff runs exePath's handoff-check for this binary's format. Any
-// failure — the binary does not start, exits non-zero, or hangs past ctx —
-// means it must not be handed sessions.
-func preflightHandoff(ctx context.Context, exePath string) (err error) {
+// checkHandoff is handoff-check's verdict for format and the connect
+// command line args (none: format only).
+func checkHandoff(root *cobra.Command, format int, args []string) (err error) {
 	if !handoffSupported {
 		return errHandoffUnsupported
 	}
-	cmd := exec.CommandContext(ctx, exePath, "sandbox", "handoff-check", "--format", strconv.Itoa(handoffFormat)) //nolint:gosec
+	if !handoffFormatSupported(format) {
+		return fmt.Errorf("hand-over format %d is not supported (this binary reads format %d)", format, handoffFormat)
+	}
+	if len(args) == 0 {
+		return nil
+	}
+	return validateConnectCommandLine(root, args)
+}
+
+// validateConnectCommandLine checks that args (a command line without the
+// program name) is a "sandbox connect" this binary accepts: the command
+// exists, every flag parses, and connect's validation (its PreRunE) passes.
+func validateConnectCommandLine(root *cobra.Command, args []string) (err error) {
+	target, rest, err := root.Find(args)
+	if err != nil {
+		return fmt.Errorf("connect command line: %w", err)
+	}
+	if target.Name() != "connect" || !target.HasParent() || target.Parent().Name() != "sandbox" {
+		return fmt.Errorf("connect command line: %q is not a sandbox connect command", target.CommandPath())
+	}
+	if err := target.ParseFlags(rest); err != nil {
+		return fmt.Errorf("connect command line: %w", err)
+	}
+	positional := target.Flags().Args()
+	if err := target.ValidateArgs(positional); err != nil {
+		return fmt.Errorf("connect command line: %w", err)
+	}
+	if target.PreRunE != nil {
+		if err := target.PreRunE(target, positional); err != nil {
+			return fmt.Errorf("connect command line: %w", err)
+		}
+	}
+	return nil
+}
+
+// preflightHandoff runs exePath's handoff-check for this binary's format and
+// the command line connectArgs (os.Args[1:]) the hand-over will restart it
+// with. Any failure — the binary does not start, exits non-zero, rejects the
+// command line, or hangs past ctx — means it must not be handed sessions.
+//
+// This invocation is a contract with every later release: it must keep
+// accepting "sandbox handoff-check --format N -- <connect command line>".
+func preflightHandoff(ctx context.Context, exePath string, connectArgs []string) (err error) {
+	if !handoffSupported {
+		return errHandoffUnsupported
+	}
+	argv := []string{"sandbox", "handoff-check", "--format", strconv.Itoa(handoffFormat)}
+	if len(connectArgs) > 0 {
+		argv = append(append(argv, "--"), connectArgs...)
+	}
+	cmd := exec.CommandContext(ctx, exePath, argv...) //nolint:gosec
 	cmd.Env = withoutEnv(os.Environ(), handoffEnv)
 	// A child the script left behind can hold the output pipe open; do not
 	// wait on it past the kill.

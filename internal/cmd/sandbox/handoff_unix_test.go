@@ -37,15 +37,17 @@ func TestPreflightHandoffRunsCheckCommand(t *testing.T) {
 if [ -n "${`+handoffEnv+`+x}" ]; then exit 9; fi
 exit 0`)
 
-	require.NoError(t, preflightHandoff(context.Background(), exe))
+	connectArgs := []string{"--profile", "dev", "sandbox", "connect", "sb-1", "--mode", "headless"}
+	require.NoError(t, preflightHandoff(context.Background(), exe, connectArgs))
 	got, err := os.ReadFile(argsFile)
 	require.NoError(t, err)
-	assert.Equal(t, "sandbox handoff-check --format 1\n", string(got))
+	assert.Equal(t, "sandbox handoff-check --format 1 -- --profile dev sandbox connect sb-1 --mode headless\n", string(got),
+		"the new binary must check the exact command line it will be started with")
 }
 
 func TestPreflightHandoffFailsOnNonZeroExit(t *testing.T) {
 	exe := writeScript(t, "exit 3")
-	assert.Error(t, preflightHandoff(context.Background(), exe))
+	assert.Error(t, preflightHandoff(context.Background(), exe, nil))
 }
 
 func TestPreflightHandoffTimesOut(t *testing.T) {
@@ -54,7 +56,7 @@ func TestPreflightHandoffTimesOut(t *testing.T) {
 	defer cancel()
 
 	start := time.Now()
-	assert.Error(t, preflightHandoff(ctx, exe))
+	assert.Error(t, preflightHandoff(ctx, exe, nil))
 	assert.Less(t, time.Since(start), 2*time.Second, "a hung new binary must not stall the upgrade")
 }
 

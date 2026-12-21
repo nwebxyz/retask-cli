@@ -10,6 +10,7 @@ import (
 	"strings"
 	"sync/atomic"
 	"syscall"
+	"time"
 
 	connectrpc "connectrpc.com/connect"
 	"github.com/charmbracelet/lipgloss"
@@ -76,6 +77,17 @@ func newConnectCommand(gf *flags.Global) *cobra.Command {
 	var autoUpgrade string
 	var maxSessions int
 	var logFlags logFileFlags
+	// Set by PreRunE from the flags and environment. handoff-check runs the
+	// same PreRunE on the command line a hand-over will restart with.
+	var (
+		retentionWindow     time.Duration
+		retentionOn         bool
+		autoUpgradeInterval time.Duration
+		autoUpgradeOn       bool
+		logCfg              agentfleet.LogFileConfig
+		showLogPath         bool
+		sessionBufBytes     int
+	)
 	cmd := &cobra.Command{
 		Use:   "connect <id>",
 		Short: "Connect this machine as a Private VM sandbox",
@@ -154,7 +166,10 @@ Environment:
   RETASK_SANDBOX_LOG_BACKUPS          Rotated generations kept (overridden by --log-backups)
   RETASK_SANDBOX_NO_LOG_PATH=1        Hide the log path from the TUI without the flag`,
 		Args: cobra.ExactArgs(1),
-		RunE: func(cmd *cobra.Command, args []string) error {
+		// PreRunE validates every flag and environment setting, with no side
+		// effects, so a new release can check (handoff-check) that it accepts
+		// the command line it would be restarted with.
+		PreRunE: func(cmd *cobra.Command, args []string) (err error) {
 			if mode != "auto" && mode != "tui" && mode != "headless" {
 				return fmt.Errorf("invalid --mode %q: must be auto, tui, or headless", mode)
 			}
@@ -162,14 +177,25 @@ Environment:
 			if maxSessions < 1 {
 				return fmt.Errorf("invalid --max-sessions %d: must be at least 1", maxSessions)
 			}
-			retentionWindow, retentionOn, err := parseRetention(retention)
-			if err != nil {
+			if retentionWindow, retentionOn, err = parseRetention(retention); err != nil {
 				return err
 			}
-			autoUpgradeInterval, autoUpgradeOn, err := parseAutoUpgrade(autoUpgrade)
-			if err != nil {
+			if autoUpgradeInterval, autoUpgradeOn, err = parseAutoUpgrade(autoUpgrade); err != nil {
 				return err
 			}
+			if logCfg, showLogPath, err = logFlags.resolve(cmd); err != nil {
+				return err
+			}
+			// Per-session output buffer: flag wins, else env, else default.
+			if v := os.Getenv("RETASK_SANDBOX_SESSION_BUFFER"); v != "" && !cmd.Flags().Changed("session-buffer") {
+				sessionBuffer = v
+			}
+			if sessionBufBytes, err = parseByteSize(sessionBuffer); err != nil {
+				return fmt.Errorf("--session-buffer: %w", err)
+			}
+			return nil
+		},
+		RunE: func(cmd *cobra.Command, args []string) error {
 			// A dev build has no published release to upgrade to or from;
 			// skip the feature entirely rather than erroring every run.
 			autoUpgradeOn = autoUpgradeOn && version.Version != "dev"
@@ -255,10 +281,6 @@ Environment:
 			fleetCfg.TUI.AutoOpen = autoOpen || os.Getenv("RETASK_SANDBOX_AUTO_OPEN_SESSION") == "1"
 			fleetCfg.TUI.FilterLines = filterLines
 
-			logCfg, showLogPath, err := logFlags.resolve(cmd)
-			if err != nil {
-				return err
-			}
 			// A disabled log file yields a nil *LogFile, which discards writes,
 			// so the tee below needs no branch for it.
 			logFile, err := agentfleet.OpenLogFile(logCfg)
@@ -309,15 +331,6 @@ Environment:
 			}
 			sessLog := newSessionLog(baseDir, sandboxID)
 			autoRespond := !(noAutoRespond || os.Getenv("RETASK_SANDBOX_NO_AUTO_RESPOND") == "1")
-
-			// Per-session output buffer: flag wins, else env, else default.
-			if v := os.Getenv("RETASK_SANDBOX_SESSION_BUFFER"); v != "" && !cmd.Flags().Changed("session-buffer") {
-				sessionBuffer = v
-			}
-			sessionBufBytes, err := parseByteSize(sessionBuffer)
-			if err != nil {
-				return fmt.Errorf("--session-buffer: %w", err)
-			}
 
 			sm := newSessionManager(
 				sandboxID, wsBase,
@@ -374,7 +387,7 @@ Environment:
 					}
 					pctx, cancel := context.WithTimeout(ctx, handoffPreflightTimeout)
 					defer cancel()
-					return preflightHandoff(pctx, exe)
+					return preflightHandoff(pctx, exe, os.Args[1:])
 				}
 				checker := newAutoUpgradeChecker(autoUpgradeInterval, sm, preflight, logger, func(handoff bool, swap stagedUpgrade) {
 					if handoff {

@@ -2,6 +2,8 @@ package sandbox
 
 import (
 	"bytes"
+	"github.com/nwebxyz/retask-cli/internal/flags"
+	"github.com/spf13/cobra"
 	"testing"
 	"time"
 
@@ -85,4 +87,36 @@ func TestHandoffCheckCommand(t *testing.T) {
 	assert.NoError(t, run("--format", "1"))
 	assert.Error(t, run("--format", "2"))
 	assert.True(t, newHandoffCheckCommand().Hidden, "handoff-check is internal and must stay out of --help")
+}
+
+// The new binary is started with the running connect's exact arguments. If
+// it would reject them (a flag renamed or removed, stricter validation), the
+// exec would fail after the hand-over began and every agent would die; so the
+// check parses and validates them first.
+func TestHandoffCheckValidatesConnectCommandLine(t *testing.T) {
+	run := func(connectArgs ...string) error {
+		root := &cobra.Command{Use: "retask", SilenceUsage: true, SilenceErrors: true}
+		root.AddCommand(NewCommand(&flags.Global{}))
+		root.SetArgs(append([]string{"sandbox", "handoff-check", "--format", "1", "--"}, connectArgs...))
+		root.SetOut(&bytes.Buffer{})
+		root.SetErr(&bytes.Buffer{})
+		return root.Execute()
+	}
+	assert.NoError(t, run("sandbox", "connect", "sb-1", "--mode", "headless", "--retention", "7d", "--session-buffer", "1MB"))
+	assert.Error(t, run("sandbox", "connect", "sb-1", "--mode", "bogus"), "a value connect rejects")
+	assert.Error(t, run("sandbox", "connect", "sb-1", "--session-buffer", "lots"), "validation that runs late in connect")
+	assert.Error(t, run("sandbox", "connect", "sb-1", "--no-such-flag"), "a flag this binary does not have")
+	assert.Error(t, run("sandbox", "connect"), "connect's positional arguments")
+	assert.Error(t, run("sandbox", "list"), "only a connect command line can be handed over")
+}
+
+// The pre-flight logs the check's output: a rejection must say why.
+func TestHandoffCheckPrintsWhyItRejects(t *testing.T) {
+	var stderr bytes.Buffer
+	cmd := newHandoffCheckCommand()
+	cmd.SetArgs([]string{"--format", "2"})
+	cmd.SetOut(&bytes.Buffer{})
+	cmd.SetErr(&stderr)
+	require.Error(t, cmd.Execute())
+	assert.Contains(t, stderr.String(), "format 2 is not supported")
 }

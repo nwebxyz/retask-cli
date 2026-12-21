@@ -136,3 +136,20 @@ func equalStrings(a, b []string) bool {
 	}
 	return true
 }
+
+// handoff-check validates a connect command line against the real command
+// tree, global flags included: the hand-over restarts with os.Args unchanged.
+func TestHandoffCheckAcceptsRealConnectCommandLine(t *testing.T) {
+	run := func(connectArgs ...string) error {
+		root := newRootCommand()
+		root.SilenceUsage, root.SilenceErrors = true, true
+		root.SetArgs(append([]string{"sandbox", "handoff-check", "--format", "1", "--"}, connectArgs...))
+		return root.Execute()
+	}
+	if err := run("--profile", "dev", "sandbox", "connect", "sb-1", "--mode", "headless", "--insecure"); err != nil {
+		t.Errorf("a valid command line with global flags was rejected: %v", err)
+	}
+	if err := run("--profile", "dev", "sandbox", "connect", "sb-1", "--mode", "bogus"); err == nil {
+		t.Error("an invalid --mode was accepted")
+	}
+}
